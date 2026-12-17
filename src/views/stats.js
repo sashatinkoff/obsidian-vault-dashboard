@@ -17,6 +17,8 @@ const pad = (n) => String(n).padStart(2, "0");
 module.exports = {
   id: "stats", title: "Статистика", icon: "trend",
   async render(ctx, el) {
+    const raw = await ctx.repo.collectAsync();
+    if (!raw || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
     let period = (ctx.session.get() || {}).statsPeriod || "all", cyear = (ctx.session.get() || {}).statsYear || "all", dispose = () => {};
     const host = h("div", { class: "sf-stats" });
     const lead = h("p", { class: "sf-stats__lead" }), per = h("div", { class: "sf-stats__period" });
@@ -25,7 +27,7 @@ module.exports = {
 
     function draw() {
       dispose(); clear(host);
-      const now = Date.now(), raw = ctx.repo.collect(), all = raw.filter((p) => p.ts > 0), undated = raw.length - all.length, thisYear = new Date(now).getFullYear(), yearPosts = A.inPeriod(all, "year", now), posts = A.inPeriod(all, period, now), byDay = countByDay(posts);
+      const now = Date.now(), all = raw.filter((p) => p.ts > 0), undated = raw.length - all.length, thisYear = new Date(now).getFullYear(), yearPosts = A.inPeriod(all, "year", now), posts = A.inPeriod(all, period, now), byDay = countByDay(posts);
       const years = A.byYear(all);
       if (cyear !== "all" && !years.some((y) => String(y.year) === cyear)) cyear = "all";
       // «Когда вы пишете» и «дни недели»: общее (по выбранному периоду) или разрез по конкретному году

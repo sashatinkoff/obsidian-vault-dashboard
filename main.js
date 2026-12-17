@@ -1,4 +1,4 @@
-/* Journal Stream v2.5.3 — собранный файл (tools/build.js). Не редактируйте: правьте src/ и пересобирайте. */
+/* Journal Stream v2.5.8 — собранный файл (tools/build.js). Не редактируйте: правьте src/ и пересобирайте. */
 const __JS_BUNDLE__ = {
   modules: {
 "app/actions": function (module, exports, require) {
@@ -103,7 +103,11 @@ async function createCore(plugin) {
       if (nn.rule === "%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD-hh-mm") { nn.rule = "%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD hh-mm-ss"; ch = true; }
       if (ch) db.save(); } }
   await loadCss(storage);
-  return { plugin, app: plugin.app, storage, db, instances: new Set(), defaults: DEFAULTS };
+  // Общие кэши на время жизни плагина: отдельные вкладки и code-блоки
+  // переиспользуют список MetadataCache и уже вычисленные признаки анализа.
+  const content = createContent({ app: plugin.app, config: db.data.settings });
+  const repo = createPostsRepo({ app: plugin.app, config: db.data.settings });
+  return { plugin, app: plugin.app, storage, db, content, repo, instances: new Set(), defaults: DEFAULTS };
 }
 
 // opts: { container, input, sourcePath, component, boot }
@@ -124,8 +128,8 @@ async function mount(core, { container, input = {}, sourcePath = "", component =
   ctx.presets = createPresets({ db });
   ctx.md = createMarkdown({ app, component });
   ctx.media = createMedia(app);
-  ctx.content = createContent({ app, config });
-  ctx.repo = createPostsRepo({ app, config });
+  ctx.content = core.content;
+  ctx.repo = core.repo;
   const popup = createNotePopup(ctx);
   ctx.openPreview = (link, source) => popup.open(link, source);
   ctx.closePreview = popup.close;
@@ -141,8 +145,19 @@ async function mount(core, { container, input = {}, sourcePath = "", component =
 
   const inst = {
     ctx,
-    // Изменились заметки vault: следующий рендер перечитает список (без лишней работы на каждое событие)
+    // Принудительный полный сброс списка (например, после изменения настроек).
     markDirty() { ctx.repo.markDirty(); },
+    // Мягкое обновление активного экрана после внешней синхронизации: repo уже применил изменения.
+    refresh() {
+      if (ctx.destroyed) return;
+      if (typeof ctx.reload !== "function") { ctx.repo.markDirty(); return; }
+      const scroller = ctx.scroll.scroller();
+      const scrollTop = scroller ? scroller.scrollTop : ((ctx.session.get() || {}).scroll || 0);
+      const rerender = ctx.reload();
+      // Синхронизация не должна выбрасывать пользователя из середины ленты.
+      if (scrollTop > 0) return Promise.resolve(rerender).then(() => ctx.scroll.restore(scrollTop));
+      return rerender;
+    },
     destroy() {
       if (ctx.destroyed) return;
       ctx.destroyed = true;
@@ -268,17 +283,23 @@ async function mountShell(ctx, container) {
     if (dispose) { try { dispose(); } catch (e) {} dispose = null; }
     clear(region);
     const view = views.get(store.get().view);
+    ctx.isRenderCurrent = () => my === token && !ctx.destroyed;
     root.dataset.sfView = view.id;
     // Пока экран строится — шиммеры карточек; стартовую заглушку из view.js убираем, как только появились эти
-    region.append(skeletonGrid(ctx, { count: 6 }));
+    const loading = skeletonGrid(ctx, { count: 6 });
+    loading.classList.add("sf-loading-grid");
+    region.append(loading);
     if (ctx.boot && ctx.boot.remove) { ctx.boot.remove(); ctx.boot = null; }
-    await new Promise((r) => setTimeout(r, 0)); // отдать кадр браузеру, чтобы шиммеры успели отрисоваться до тяжёлой работы
+    await new Promise((r) => setTimeout(r, 0)); // дать браузеру показать заглушки до начала подготовки данных
     if (my !== token || ctx.destroyed) return;
-    clear(region);
     try {
+      // Не очищаем region: view.render может ждать collectAsync() 1–2 секунды.
+      // Заглушки остаются видимыми до фактической готовности экрана, затем удаляются в том же кадре.
       const d = await view.render(ctx, region);
       if (my === token) dispose = d; else if (d) d();
+      loading.remove();
     } catch (e) {
+      loading.remove();
       console.error(e);
       region.append(h("pre", { class: "sf-error" }, `[journal-stream] ошибка экрана «${view.id}»:\n${e && e.stack ? e.stack : e}`));
     }
@@ -328,11 +349,10 @@ module.exports = function createAppState({ db, config, input, session }) {
 
 },
 "app/version": function (module, exports, require) {
-// app/version.js — ЕДИНСТВЕННЫЙ источник версии кода. При выпуске: поднять VERSION здесь и в manifest.json и добавить запись
-// в README → «История версий» (тест tests/run.js проверяет, что версии совпадают и запись есть).
+// app/version.js — ЕДИНСТВЕННЫЙ источник версии кода. При выпуске: поднять VERSION здесь и в manifest.json и добавить запись в README → «История версий».
 module.exports = {
-  VERSION: "2.5.3",
-  RELEASED: "2026-11-09",
+  VERSION: "2.5.8",
+  RELEASED: "2026-12-15",
 };
 
 },
@@ -407,13 +427,13 @@ const { predicates } = require("filters/predicates");
 const { merge } = require("filters/state");
 const { get: sorter } = require("filters/sorters");
 
-function matches(post, filter, now) {
-  for (const key of Object.keys(predicates)) if (!predicates[key](post, filter, now)) return false;
+function matches(post, filter, now, textMatches = null) {
+  for (const key of Object.keys(predicates)) if (!predicates[key](post, filter, now, textMatches)) return false;
   return true;
 }
-function applyFilter(posts, filter, now = Date.now()) {
+function applyFilter(posts, filter, now = Date.now(), textMatches = null) {
   const f = merge(filter);
-  return posts.filter((p) => matches(p, f, now));
+  return posts.filter((p) => matches(p, f, now, textMatches));
 }
 function sortPosts(posts, key) { return posts.slice().sort(sorter(key)); }
 module.exports = { matches, applyFilter, sortPosts };
@@ -481,13 +501,21 @@ const { applyQuick } = require("filters/quick-modes");
 
 function run(posts, state, env) {
   const c = { now: env.now || Date.now(), seed: state.seed, config: env.config, flags: env.flags };
-  const filtered = applyFilter(posts, state.filter, c.now);
+  const filtered = applyFilter(posts, state.filter, c.now, env.textMatches || null);
   let list = applyQuick(filtered, state.quick, c);
   list = sortPosts(list, state.quick === "random" ? "date-desc" : state.filter.sort);
   const pinned = list.filter((p) => env.flags.isPinned(p));
   return { filtered, list: pinned.length ? [...pinned, ...list.filter((p) => !env.flags.isPinned(p))] : list };
 }
-module.exports = { run };
+// Кандидаты для полнотекстового поиска: применяем все фильтры, кроме текста.
+// Быстрые режимы применяются позже — ровно как и в обычном run().
+function searchCandidates(posts, state, env) {
+  const now = env.now || Date.now();
+  const filter = { ...state.filter, text: "" };
+  return applyFilter(posts, filter, now);
+}
+
+module.exports = { run, searchCandidates };
 
 },
 "filters/predicates": function (module, exports, require) {
@@ -514,9 +542,13 @@ const predicates = {
     return true;
   },
   backlinks: (p, f) => p.backlinks >= (f.minBacklinks || 0),
-  text: (p, f) => {
+  text: (p, f, _now, textMatches) => {
     const words = norm((f.text || "").trim()).split(/\s+/).filter(Boolean);
-    return words.every((w) => p.search.includes(w) || (p.searchBody || "").includes(w));
+    if (!words.length) return true;
+    // Когда текстовый поиск уже выполнен асинхронно, используем его набор совпадений.
+    // Без набора (например, в простых синхронных расчётах) проверяем только метаданные.
+    if (textMatches) return textMatches.has(p.path);
+    return words.every((w) => p.search.includes(w));
   },
 };
 module.exports = { predicates, tagHit };
@@ -1228,7 +1260,12 @@ function createPost(page, config) {
   if (ts == null) { const c = toMs(F.cday), c2 = toMs(F.ctime); ts = plausible(c) ? c : plausible(c2) ? c2 : 0; }
 
   const tags = [...new Set(toArray(F.tags).map(normTag).filter(Boolean))];
-  const outPaths = toArray(F.outlinks).map((l) => String((l && l.path) || "")).filter(Boolean);
+  const sourceOutlinks = toArray(F.outlinks);
+  // Если пути уже нормализованы репозиторием, сохраняем тот же массив (без второй копии).
+  const outPaths = !sourceOutlinks.length || typeof sourceOutlinks[0] === "string"
+    ? sourceOutlinks
+    : sourceOutlinks.map((l) => String((l && l.path) || "")).filter(Boolean);
+  const backlinkCount = F.inlinkCount != null ? Math.max(0, Number(F.inlinkCount) || 0) : toArray(F.inlinks).length;
   const kinds = outPaths.map(kindOf).filter(Boolean);
   const mediaKinds = new Set(kinds);
   const mediaCounts = { image: 0, video: 0, audio: 0 };
@@ -1242,15 +1279,17 @@ function createPost(page, config) {
     hasOwnTitle: !!explicitTitle || !/^\d{4}-\d{2}-\d{2}/.test(F.name),
     ts, hasTime: timed, tags,
     source: matchSource(F.path, config.sources),
-    backlinks: toArray(F.inlinks).length,
+    backlinks: backlinkCount,
     links: outPaths.length,
+    // Нужны для точечного изменения backlink-счётчиков без построения глобального графа Set-ов.
+    outlinkPaths: outPaths,
     size: F.size || 0,
     mtime: toMs(F.mtime) || 0,
     mediaKinds, mediaCounts,
     typeHint: type,
     favoriteMeta: pageField(page, [config.favoriteField]) === true || tags.some((t) => (config.favoriteTags || []).includes(t)),
     cover: pageField(page, ["cover", "image", "обложка"]) || null,
-    tasksTotal: toArray(F.tasks).length,
+    tasksTotal: F.taskCount != null ? Math.max(0, Number(F.taskCount) || 0) : toArray(F.tasks).length,
     attrs: new Set(),
     search: norm(String(explicitTitle || "") + " " + F.name + " " + tags.join(" ")),
     feats: null, // заполняется после чтения тела (services/content)
@@ -1281,7 +1320,6 @@ function refreshAttrs(post, config) {
 function enrichPost(post, feats, config) {
   post.feats = feats;
   post.words = feats.words;
-  post.searchBody = norm(feats.body); // весь текст заметки (без frontmatter), а не только превью
   refreshAttrs(post, config);
   return post;
 }
@@ -1380,7 +1418,7 @@ module.exports = function registerCommands(plugin, core) {
 
 },
 "plugin/index": function (module, exports, require) {
-// plugin/index.js — точка сборки плагина: общее ядро, вид-вкладка, code-block, настройки, команды, обновление при изменениях vault.
+// plugin/index.js — точка сборки плагина: общее ядро, вид-вкладка, code-block, настройки, команды и синхронизация изменений vault.
 const { createCore } = require("app/main");
 const { JournalStreamView, VIEW_TYPE } = require("plugin/view");
 const { JournalStreamSettingTab } = require("plugin/settings-tab");
@@ -1392,16 +1430,17 @@ async function setup(plugin) {
   const core = await createCore(plugin);
   plugin.core = core;
 
-  // Изменения в настройках применяем «мягко»: перерисовываем открытые вкладки (code-block'и обновятся при следующем рендере заметки).
+  // Изменения в настройках применяем «мягко»: перерисовываем открытые вкладки (code-блоки обновятся при следующем рендере заметки).
   const remount = debounce(async (hard) => {
     await require("services/css-loader")(core.storage);
+    core.repo.markDirty();
     if (hard) window.__sfSession = {};
     for (const leaf of plugin.app.workspace.getLeavesOfType(VIEW_TYPE)) if (leaf.view && leaf.view.remount) await leaf.view.remount();
     if (hard) { window.__sfSession = {}; for (const i of [...core.instances]) i.markDirty(); }
   }, 600);
   plugin.scheduleRemount = (hard) => remount(hard);
 
-  // Создание заметки без открытой ленты (команда палитры): минимальный контекст поверх общих настроек
+  // Создание заметки без открытой ленты (команда палитры): минимальный контекст поверх общих настроек.
   plugin.createNote = async () => {
     const { Notice } = require("obsidian");
     try {
@@ -1414,15 +1453,109 @@ async function setup(plugin) {
   registerCommands(plugin, core);
   plugin.addSettingTab(new JournalStreamSettingTab(plugin.app, plugin, core));
 
-  // Заметки изменились/появились/удалены: помечаем списки устаревшими — следующий рендер/«Перечитать» подхватит.
-  const dirty = debounce(() => { for (const i of core.instances) i.markDirty(); }, 1500);
-  plugin.registerEvent(plugin.app.metadataCache.on("resolved", dirty));
-  plugin.registerEvent(plugin.app.vault.on("create", dirty));
-  plugin.registerEvent(plugin.app.vault.on("delete", dirty));
-  plugin.registerEvent(plugin.app.vault.on("rename", dirty));
+  // Внешние изменения (в частности, Syncthing) применяем пачкой. modify инвалидирует контент сразу,
+  // но обновление карточки ждёт metadataCache.changed: событие changed приходит после обновления кэша YAML/ссылок.
+  const pendingUpserts = new Set();
+  const pendingDeletes = new Set();
+  let rebuildLinks = false;
+  let timer = null;
+  let flushing = false;
+  let disposed = false;
+
+  function scheduleFlush(delay = 500) {
+    if (disposed) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(flushChanges, delay);
+  }
+
+  function queueUpsert(file, delay = 500) {
+    const path = file && file.path;
+    if (!path || !String(path).toLowerCase().endsWith(".md")) return;
+    core.content.invalidate(path);
+    pendingDeletes.delete(path);
+    pendingUpserts.add(path);
+    scheduleFlush(delay);
+  }
+
+  function queueDelete(fileOrPath, delay = 500) {
+    const path = typeof fileOrPath === "string" ? fileOrPath : fileOrPath && fileOrPath.path;
+    if (!path || !String(path).toLowerCase().endsWith(".md")) return;
+    core.content.invalidate(path);
+    pendingUpserts.delete(path);
+    pendingDeletes.add(path);
+    rebuildLinks = true;
+    scheduleFlush(delay);
+  }
+
+  async function flushChanges() {
+    timer = null;
+    if (disposed) return;
+    if (flushing) { scheduleFlush(250); return; }
+    if (!pendingUpserts.size && !pendingDeletes.size) return;
+
+    const batch = {
+      upsertPaths: [...pendingUpserts],
+      deletePaths: [...pendingDeletes],
+      rebuildLinks,
+    };
+    pendingUpserts.clear();
+    pendingDeletes.clear();
+    rebuildLinks = false;
+    flushing = true;
+    try {
+      await core.repo.applyChanges(batch);
+      // Рендер строится из уже обновлённого массива. Фильтры и поисковый запрос остаются в store.
+      for (const instance of [...core.instances]) instance.refresh ? instance.refresh() : instance.markDirty();
+    } catch (e) {
+      console.warn("[journal-stream] не удалось применить изменения хранилища", e);
+      core.repo.markDirty();
+      for (const instance of [...core.instances]) instance.refresh ? instance.refresh() : instance.markDirty();
+    } finally {
+      flushing = false;
+      if (pendingUpserts.size || pendingDeletes.size) scheduleFlush(250);
+    }
+  }
+
+  // modify наступает до обновления MetadataCache. Инвалидируем текст немедленно, а карточку
+  // обновим позже; если MetadataCache.changed придёт, он сократит ожидание до 500 мс.
+  plugin.registerEvent(plugin.app.vault.on("modify", (file) => queueUpsert(file, 1600)));
+  plugin.registerEvent(plugin.app.vault.on("create", (file) => {
+    rebuildLinks = true;
+    queueUpsert(file, 500);
+  }));
+  plugin.registerEvent(plugin.app.vault.on("delete", (file) => queueDelete(file, 500)));
+  plugin.registerEvent(plugin.app.vault.on("rename", (file, oldPath) => {
+    if (oldPath) queueDelete(oldPath, 500);
+    rebuildLinks = true;
+    queueUpsert(file, 500);
+  }));
+  plugin.registerEvent(plugin.app.metadataCache.on("changed", (file) => queueUpsert(file, 500)));
+  plugin.registerEvent(plugin.app.metadataCache.on("deleted", (file) => queueDelete(file, 500)));
+
+  // resolved — однократное завершение первичного разрешения ссылок всего vault.
+  // Если оно пришло после открытия ленты, пересобираем только список MetadataCache, не тела заметок.
+  let initiallyResolved = false;
+  plugin.registerEvent(plugin.app.metadataCache.on("resolved", () => {
+    if (initiallyResolved || disposed) return;
+    initiallyResolved = true;
+    core.repo.markDirty();
+    for (const instance of [...core.instances]) instance.refresh ? instance.refresh() : instance.markDirty();
+  }));
+
+  plugin.__journalStreamSyncDispose = () => {
+    disposed = true;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    pendingUpserts.clear();
+    pendingDeletes.clear();
+  };
 }
 
 function teardown(plugin) {
+  if (plugin.__journalStreamSyncDispose) {
+    try { plugin.__journalStreamSyncDispose(); } catch (e) {}
+    plugin.__journalStreamSyncDispose = null;
+  }
   const core = plugin.core;
   if (!core) return;
   for (const i of [...core.instances]) i.destroy();
@@ -1498,7 +1631,7 @@ class JournalStreamSettingTab extends PluginSettingTab {
     toggle("Бейдж источника на карточках", "Имеет смысл при нескольких папках.", "showSourceBadge");
 
     el.createEl("h2", { text: "Поиск и диагностика" });
-    toggle("Фоновая индексация текстов", "После открытия ленты читает тела заметок в фоне — поиск находит и по тексту, не только по заголовкам.", "autoIndex");
+    toggle("Фоновый анализ всех заметок", "Не нужен для полнотекстового поиска. Включайте только если хотите заранее определить контентные типы и атрибуты (например, цитаты и внешние ссылки) для всего хранилища. На большом vault увеличивает фоновую нагрузку.", "deepScan");
     toggle("Подробный лог (debug)", "Пишет в консоль (Ctrl+Shift+I) ход восстановления прокрутки.", "debug");
 
     el.createEl("h2", { text: "Данные" });
@@ -1650,10 +1783,10 @@ const DEFAULTS = {
   insightsCount: 3,           // сколько карточек в «Случайных озарениях» по умолчанию (переключатель на обзоре запоминается)
   insightsOptions: [3, 6, 9, 12],
   topTags: 24,
-  concurrency: 8,             // параллельное чтение заметок
+  concurrency: 3,             // параллельное чтение заметок (верхний предел — 3; фоновая индексация использует 2)
   debug: false,               // true: подробный лог восстановления прокрутки в консоль (Ctrl+Shift+I)
-  autoIndex: true,            // после открытия ленты в фоне индексировать тексты заметок — поиск находит и по тексту, не только по заголовкам
-  deepScan: false,            // true: прочитать тела всех заметок (точные «Цитаты/Ссылки» в фильтре, но медленнее)
+  autoIndex: false,           // legacy: полнотекстовый поиск больше не использует фоновую индексацию
+  deepScan: false,            // true: фоновый анализ всех заметок для точных контентных типов/атрибутов
   showSourceBadge: false,   // бейдж источника на карточке (имеет смысл при нескольких источниках)
   dql: { dateExpr: "file.cday" },
 };
@@ -1662,37 +1795,328 @@ module.exports = { DEFAULTS };
 
 },
 "services/content": function (module, exports, require) {
-// services/content.js — ленивое чтение тела заметок с кэшем по mtime.
+// services/content.js — общий кэш анализа заметок на время жизни плагина.
+// Храним компактные признаки анализа и ограниченный LRU-кэш результатов карточек.
+// Полнотекстовый поиск читает тела лениво и не сохраняет их в отдельном кэше плагина.
 const { analyze } = require("model/analyzer");
-const { enrichPost } = require("model/post");
+const { enrichPost, refreshAttrs } = require("model/post");
 const types = require("types");
+const { norm } = require("lib/search");
+const { stripFrontmatter } = require("lib/text");
 const { mapPool } = require("lib/async");
 
-module.exports = function createContent({ app, config }) {
-  const cache = new Map(); // path -> { mtime, feats }
+const FEATURE_CACHE_LIMIT = 96;
+const INDEX_CONCURRENCY = 2;
+const YIELD_EVERY = 4;
+const SEARCH_CONCURRENCY = 3;
+const SEARCH_PROGRESS_EVERY = 16;
+const SEARCH_YIELD_EVERY = 128;
 
-  async function load(post) {
-    const file = app.vault.getAbstractFileByPath(post.path);
-    if (!file) return null;
-    const mtime = file.stat ? file.stat.mtime : 0;
-    let hit = cache.get(post.path);
-    if (!hit || hit.mtime !== mtime) {
-      const raw = await app.vault.cachedRead(file);
-      hit = { mtime, feats: analyze(raw) };
-      cache.set(post.path, hit);
+module.exports = function createContent({ app, config = {} }) {
+  // Пользовательское значение можно уменьшить, но не поднять выше безопасного лимита.
+  const READ_CONCURRENCY = Math.max(1, Math.min(3, Number(config.concurrency) || 3));
+  // path -> компактные признаки анализа; полного текста здесь нет.
+  const summaryCache = new Map();
+  // path + mtime -> полный объект analyze(); ограничен по размеру.
+  const featureCache = new Map();
+  const inFlight = new Map();
+  let generation = 0;
+  const pathGenerations = new Map();
+  let activeReads = 0;
+  const readQueue = [];
+
+  const fileOf = (post) => app.vault.getAbstractFileByPath(post.path);
+  const mtimeOf = (file) => file && file.stat ? file.stat.mtime : 0;
+  const featureKey = (path, mtime) => `${path}\u0000${mtime}`;
+  const yieldToMain = () => new Promise((resolve) => setTimeout(resolve, 8));
+  const yieldSearchToMain = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  async function withReadSlot(task, isCancelled = () => false) {
+    if (activeReads >= READ_CONCURRENCY) await new Promise((resolve) => readQueue.push(resolve));
+    else activeReads++;
+    try {
+      // Пока задача ждала свободный слот, запрос мог устареть — не читаем файл зря.
+      if (isCancelled()) return null;
+      return await task();
+    } finally {
+      const next = readQueue.shift();
+      if (next) next();
+      else activeReads--;
     }
-    if (post.feats !== hit.feats) {
-      enrichPost(post, hit.feats, config);
-      post.type = types.resolve(post, hit.feats).id;
-    }
-    return hit.feats;
   }
-  // Одна нечитаемая заметка не должна прерывать индексацию остальных.
-  const preload = (posts, onProgress) => mapPool(posts, config.concurrency || 8, async (p, i) => {
-    try { await load(p); } catch (e) { console.warn("[journal-stream] не удалось прочитать", p.path, e); }
-    if (onProgress) onProgress(i + 1, posts.length);
-  });
-  return { load, preload, clear: () => cache.clear() };
+
+  function touchFeatures(key, feats) {
+    featureCache.delete(key);
+    featureCache.set(key, feats);
+    while (featureCache.size > FEATURE_CACHE_LIMIT) featureCache.delete(featureCache.keys().next().value);
+  }
+
+  function getFeatures(path, file, mtime) {
+    const key = featureKey(path, mtime);
+    if (featureCache.has(key)) {
+      const feats = featureCache.get(key);
+      touchFeatures(key, feats);
+      return Promise.resolve(feats);
+    }
+    if (inFlight.has(key)) return inFlight.get(key);
+
+    const startedAt = generation;
+    const pathGeneration = pathGenerations.get(path) || 0;
+    const task = withReadSlot(async () => analyze(await app.vault.cachedRead(file)))
+      .then((feats) => {
+        if (startedAt === generation && pathGeneration === (pathGenerations.get(path) || 0)) touchFeatures(key, feats);
+        return feats;
+      })
+      .finally(() => {
+        if (inFlight.get(key) === task) inFlight.delete(key);
+        const prefix = path + "\u0000";
+        // Версию пути держим только пока по нему действительно выполняется чтение.
+        if (![...inFlight.keys()].some((activeKey) => activeKey.startsWith(prefix))) pathGenerations.delete(path);
+      });
+    inFlight.set(key, task);
+    return task;
+  }
+
+  function compact(post, feats, config) {
+    enrichPost(post, feats, config);
+    post.type = types.resolve(post, feats).id;
+    post.readMin = feats.readMin;
+    return {
+      mtime: post.mtime,
+      words: feats.words,
+      readMin: feats.readMin,
+      mediaKinds: [...new Set((feats.media || []).map((m) => m.kind).filter(Boolean))],
+      taskCount: feats.tasks ? feats.tasks.total : 0,
+      quoteCount: (feats.quotes || []).length,
+      quoteRatio: feats.quoteRatio || 0,
+      externalCount: (feats.external || []).length,
+      type: post.type,
+    };
+  }
+
+  function saveSummary(path, mtime, summary) {
+    summaryCache.set(path, { ...summary, mtime });
+  }
+
+  // Воссоздаём все признаки, нужные фильтрам и автоопределению типа, без хранения
+  // полного тела заметки на каждом объекте post.
+  function applySummary(post, summary, config) {
+    post.words = summary.words;
+    post.readMin = summary.readMin;
+
+    const media = (summary.mediaKinds || []).map((kind) => ({ kind }));
+    const minimalFeats = {
+      media,
+      byKind: (kind) => media.filter((m) => m.kind === kind),
+      tasks: { total: summary.taskCount || 0 },
+      quotes: new Array(summary.quoteCount || 0),
+      quoteRatio: summary.quoteRatio || 0,
+      external: new Array(summary.externalCount || 0),
+      words: summary.words || 0,
+    };
+    // refreshAttrs учитывает настройки текущего вида (например, пользовательские теги цитат).
+    const previousFeats = post.feats;
+    post.feats = minimalFeats;
+    refreshAttrs(post, config);
+    post.type = types.resolve(post, minimalFeats).id;
+    post.feats = previousFeats || null;
+  }
+
+  function inspectPost(post, config, out) {
+    const file = fileOf(post);
+    if (!file) return;
+    const mtime = mtimeOf(file);
+    const summary = summaryCache.get(post.path);
+    if (summary && summary.mtime === mtime) applySummary(post, summary, config);
+    else out.push(post);
+  }
+
+  function pending(posts, config) {
+    const out = [];
+    for (const post of posts || []) inspectPost(post, config, out);
+    return out;
+  }
+
+  // Повторное открытие тоже может включать десятки тысяч файлов. Применяем готовые
+  // компактные записи порциями, отдавая главный поток Obsidian между порциями.
+  async function pendingAsync(posts, config, isCancelled = () => false) {
+    const out = [];
+    const list = posts || [];
+    for (let i = 0; i < list.length; i++) {
+      if (isCancelled()) return null;
+      inspectPost(list[i], config, out);
+      if ((i + 1) % 256 === 0) await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    return out;
+  }
+
+  async function load(post, config = {}, attempt = 0) {
+    const startedAt = generation;
+    const file = fileOf(post);
+    if (!file) return null;
+    const mtime = mtimeOf(file);
+    const pathGeneration = pathGenerations.get(post.path) || 0;
+    const summary = summaryCache.get(post.path);
+    if (summary && summary.mtime === mtime) applySummary(post, summary, config);
+
+    const feats = await getFeatures(post.path, file, mtime);
+    const currentFile = fileOf(post);
+    const changedDuringRead = startedAt !== generation ||
+      pathGeneration !== (pathGenerations.get(post.path) || 0) ||
+      !currentFile || mtimeOf(currentFile) !== mtime;
+    if (changedDuringRead) {
+      // Не сохраняем результат чтения, начатого до внешней синхронизации.
+      return attempt < 2 && currentFile ? load(post, config, attempt + 1) : null;
+    }
+
+    const compactSummary = compact(post, feats, config);
+    saveSummary(post.path, mtime, compactSummary);
+    // Полный объект нужен только тем карточкам, которые действительно отображаются.
+    post.feats = feats;
+    post.type = types.resolve(post, feats).id;
+    post.readMin = feats.readMin;
+    return feats;
+  }
+
+  async function preload(posts, onProgress, config = {}, alreadyPending = false, isCancelled = () => false) {
+    const startedAt = generation;
+    const work = alreadyPending ? (posts || []) : pending(posts, config);
+    const total = work.length;
+    let completed = 0;
+    let failed = 0;
+    if (onProgress) onProgress(0, total);
+
+    await mapPool(work, INDEX_CONCURRENCY, async (post) => {
+      if (isCancelled()) return;
+      try {
+        const file = fileOf(post);
+        if (file) {
+          const mtime = mtimeOf(file);
+          const pathGeneration = pathGenerations.get(post.path) || 0;
+          const feats = await getFeatures(post.path, file, mtime);
+          if (isCancelled()) return;
+          const currentFile = fileOf(post);
+          const changedDuringRead = startedAt !== generation ||
+            pathGeneration !== (pathGenerations.get(post.path) || 0) ||
+            !currentFile || mtimeOf(currentFile) !== mtime;
+          if (!changedDuringRead) {
+            const summary = compact(post, feats, config);
+            saveSummary(post.path, mtime, summary);
+            // Вне видимой области оставляем только компактные признаки для фильтров.
+            post.feats = null;
+          }
+        }
+      } catch (e) {
+        failed++;
+        console.warn("[journal-stream] не удалось прочитать", post.path, e);
+      } finally {
+        completed++;
+        if (onProgress) onProgress(completed, total);
+        // Не позволяем длинной цепочке Promise/microtask вытеснить отрисовку интерфейса.
+        if (completed % YIELD_EVERY === 0) await yieldToMain();
+      }
+    });
+    return { total: (posts || []).length, pending: total, indexed: total - failed, failed };
+  }
+
+  function invalidate(path) {
+    if (!path) return;
+    const clean = String(path);
+    const prefix = clean + "\u0000";
+    const hasInflight = [...inFlight.keys()].some((key) => key.startsWith(prefix));
+    if (hasInflight) pathGenerations.set(clean, (pathGenerations.get(clean) || 0) + 1);
+    summaryCache.delete(clean);
+    for (const key of featureCache.keys()) if (key.startsWith(prefix)) featureCache.delete(key);
+    for (const key of inFlight.keys()) if (key.startsWith(prefix)) inFlight.delete(key);
+  }
+
+  function clear() {
+    generation++;
+    pathGenerations.clear();
+    summaryCache.clear();
+    featureCache.clear();
+    inFlight.clear();
+  }
+
+  // Полнотекстовый поиск — ленивый: читаем только заметки, прошедшие остальные фильтры.
+  // В отличие от прежней версии, поиск не делает искусственную паузу после каждых 8 файлов
+  // и публикует найденные совпадения порциями, не дожидаясь окончания всего прохода.
+  // Тела не помещаются в отдельный кэш плагина; cachedRead использует механизм Obsidian.
+  function makeBodyMatchers(words) {
+    return words.map((word) => {
+      // Query уже нормализован (ё -> е). В теле допускаем обе буквы, без копирования
+      // и lowerCase() всего содержимого каждого Markdown-файла.
+      const escaped = String(word).replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/е/g, "[её]");
+      return new RegExp(escaped, "i");
+    });
+  }
+
+  async function search(posts, query, isCancelled = () => false, onProgress = null) {
+    const words = norm(String(query || "").trim()).split(/\s+/).filter(Boolean);
+    const matches = new Set();
+    const list = posts || [];
+    if (!words.length) return { matches, scanned: 0, failed: 0 };
+
+    const bodyMatchers = makeBodyMatchers(words);
+    let completed = 0;
+    let failed = 0;
+    const concurrency = Math.min(SEARCH_CONCURRENCY, READ_CONCURRENCY);
+    await mapPool(list, concurrency, async (post) => {
+      if (isCancelled()) return;
+      try {
+        const metadata = post.search || "";
+        // Слова, уже найденные в метаданных, не нужно повторно проверять в теле.
+        const missingMatchers = [];
+        for (let i = 0; i < words.length; i++) {
+          if (!metadata.includes(words[i])) missingMatchers.push(bodyMatchers[i]);
+        }
+        if (!missingMatchers.length) {
+          matches.add(post.path);
+          return;
+        }
+
+        const file = fileOf(post);
+        if (!file) return;
+        const mtime = mtimeOf(file);
+        const key = featureKey(post.path, mtime);
+        let body = null;
+
+        // Видимая карточка или недавний анализ уже могли загрузить тело. Используем его,
+        // но не создаём отдельный поисковый кэш и не удерживаем новые копии текста.
+        const cachedFeats = featureCache.get(key);
+        if (cachedFeats) {
+          touchFeatures(key, cachedFeats);
+          body = cachedFeats.body;
+        } else {
+          // post.feats может пережить внешнюю синхронизацию с тем же mtime.
+          // Поэтому после промаха LRU читаем актуальный файл через Obsidian.
+          const raw = await withReadSlot(() => app.vault.cachedRead(file), isCancelled);
+          if (isCancelled() || raw == null) return;
+          body = stripFrontmatter(raw);
+        }
+
+        if (missingMatchers.every((matcher) => matcher.test(body))) matches.add(post.path);
+      } catch (e) {
+        failed++;
+        // Одна нечитаемая заметка не прерывает поиск по остальным.
+      } finally {
+        completed++;
+        if (onProgress && (completed % SEARCH_PROGRESS_EVERY === 0 || completed === list.length)) {
+          onProgress(completed, list.length, failed, matches);
+        }
+        // cachedRead обычно сам отдаёт управление event loop. Дополнительный yield нужен
+        // только при часто уже-кэшированных Promise, но раз в 128 заметок, а не каждые 8.
+        if (completed % SEARCH_YIELD_EVERY === 0) await yieldSearchToMain();
+      }
+    });
+    if (onProgress && completed !== list.length && !isCancelled()) onProgress(completed, list.length, failed, matches);
+    return { matches, scanned: completed, failed };
+  }
+
+  return {
+    load, preload, pending, pendingAsync, search, invalidate, clear,
+    cacheStats: () => ({ summaries: summaryCache.size, features: featureCache.size, inFlight: inFlight.size }),
+  };
 };
 
 },
@@ -1766,22 +2190,60 @@ module.exports = function createFlags({ db }) {
 
 },
 "services/indexer": function (module, exports, require) {
-// services/indexer.js — фоновая индексация текстов заметок для поиска (один раз за сеанс, прогресс доступен подписчикам).
-// Пока индекс не готов, поиск работает по заголовкам и тегам; по завершении результаты пересчитываются автоматически.
+// services/indexer.js — необязательный фоновый анализ признаков заметок.
+// Индекс и кэш анализа принадлежат плагину, поэтому повторное открытие вида
+// повторно использует признаки, рассчитанные в текущем экземпляре плагина.
 module.exports = function createIndexer(ctx) {
   let state = { running: false, done: false, i: 0, n: 0 };
+  let task = null;
+  let generation = 0;
   const subs = new Set();
   const emit = () => subs.forEach((cb) => cb({ ...state }));
+
   return {
     status: () => ({ ...state }),
     onChange(cb) { subs.add(cb); return () => subs.delete(cb); },
-    reset() { state = { running: false, done: false, i: 0, n: 0 }; emit(); },
-    async ensure(posts) {
-      if (state.running || state.done) return;
-      state = { running: true, done: false, i: 0, n: posts.length }; emit();
-      await ctx.content.preload(posts, (i, n) => { state.i = i; if (i % 20 === 0 || i === n) emit(); });
-      state = { running: false, done: true, i: posts.length, n: posts.length }; emit();
-      ctx.actions.setFilter({}); // пересчитать ленту уже с поиском по тексту
+    reset() { generation++; state = { running: false, done: false, i: 0, n: 0 }; task = null; emit(); },
+    ensure(posts) {
+      if (task) return task;
+      const run = generation;
+      const currentTask = ctx.content.pendingAsync(posts, ctx.config, () => run !== generation).then((pending) => {
+        if (run !== generation || !pending) return { indexed: 0, pending: 0, failed: 0 };
+        if (!pending.length) {
+          state = { running: false, done: true, i: posts.length, n: posts.length };
+          emit();
+          // pendingAsync() уже восстановил компактные данные из общего кэша в новые объекты post.
+          return { indexed: 0, pending: 0, failed: 0 };
+        }
+
+        state = { running: true, done: false, i: 0, n: pending.length };
+        emit();
+        return ctx.content.preload(pending, (i, n) => {
+          if (run !== generation) return;
+          state.i = i;
+          state.n = n;
+          if (i % 20 === 0 || i === n) emit();
+        }, ctx.config, true);
+      }).then((result) => {
+        if (run !== generation) return result;
+        if (state.running) {
+          state = { running: false, done: true, i: state.n, n: state.n };
+          emit();
+        }
+        // Не перестраиваем ленту без необходимости. Если пользователь уже ввёл запрос,
+        // повторно применяем только активный запрос, чтобы отобразить актуальные признаки.
+        const text = ctx.store.get().filter && ctx.store.get().filter.text;
+        if (!ctx.destroyed && text) ctx.actions.setFilter({ text });
+        return result;
+      }).catch((e) => {
+        if (run === generation) {
+          state = { running: false, done: false, i: state.i, n: state.n };
+          emit();
+        }
+        throw e;
+      }).finally(() => { if (task === currentTask) task = null; });
+      task = currentTask;
+      return currentTask;
     },
   };
 };
@@ -1851,12 +2313,13 @@ module.exports = function createNewNote(ctx) {
 
 },
 "services/notes": function (module, exports, require) {
-// services/notes.js — чтение заметок через metadataCache Obsidian (без Dataview) и приведение к «странице» для model/post.
-// Страница: { file: { path, name, tags, inlinks, outlinks, tasks, size, ctime, mtime, cday }, ...frontmatter, title }.
-// Всё берётся из кэша метаданных — тела заметок здесь не читаются.
+// services/notes.js — чтение заметок через MetadataCache Obsidian (без Dataview и тел заметок).
+// Внутреннему репозиторию нужны только количество обратных ссылок, исходящие пути и число задач:
+// не создаём массивы объектов inlinks/outlinks и массив всех задач для каждой заметки.
 const normFmTags = (v) => (Array.isArray(v) ? v : typeof v === "string" ? v.split(/[,\s]+/) : []).map((t) => String(t).trim()).filter(Boolean);
 
 function backlinkMap(app) {
+  // Совместимый вспомогательный метод для возможных внешних потребителей.
   const res = (app.metadataCache && app.metadataCache.resolvedLinks) || {};
   const back = new Map();
   for (const from of Object.keys(res)) for (const to of Object.keys(res[from] || {})) {
@@ -1866,21 +2329,25 @@ function backlinkMap(app) {
   return back;
 }
 
-function toPage(app, file, back) {
+function toPage(app, file, backlinkCounts, outgoingByPath) {
   const cache = (app.metadataCache.getFileCache && app.metadataCache.getFileCache(file)) || {};
   const fm = cache.frontmatter || {};
-  const res = (app.metadataCache.resolvedLinks && app.metadataCache.resolvedLinks[file.path]) || {};
+  const res = outgoingByPath ? null : ((app.metadataCache.resolvedLinks && app.metadataCache.resolvedLinks[file.path]) || {});
   const tags = [...(cache.tags || []).map((t) => t.tag), ...normFmTags(fm.tags), ...normFmTags(fm.tag)];
-  const tasks = (cache.listItems || []).filter((li) => li.task !== undefined && li.task !== null);
+  let taskCount = 0;
+  for (const item of cache.listItems || []) if (item.task !== undefined && item.task !== null) taskCount++;
+  const rawBacklinks = backlinkCounts && typeof backlinkCounts.get === "function" ? backlinkCounts.get(file.path) : 0;
+  const inlinkCount = Array.isArray(rawBacklinks) ? rawBacklinks.length : Math.max(0, Number(rawBacklinks) || 0);
   const st = file.stat || {};
   const cday = st.ctime ? new Date(new Date(st.ctime).setHours(0, 0, 0, 0)).getTime() : 0;
   const page = {
     ...fm,
     file: {
       path: file.path, name: file.basename || file.name.replace(/\.md$/, ""), tags,
-      outlinks: Object.keys(res).map((p) => ({ path: p })),
-      inlinks: (back.get(file.path) || []).map((p) => ({ path: p })),
-      tasks, size: st.size || 0, ctime: st.ctime || 0, mtime: st.mtime || 0, cday,
+      // Строковые пути переиспользуются из общего индекса; не создаём массив объектов {path}.
+      outlinks: outgoingByPath ? (outgoingByPath.get(file.path) || []) : Object.keys(res).filter((target) => target && target !== file.path),
+      inlinkCount, taskCount,
+      size: st.size || 0, ctime: st.ctime || 0, mtime: st.mtime || 0, cday,
     },
   };
   return page;
@@ -1890,37 +2357,294 @@ module.exports = { toPage, backlinkMap };
 
 },
 "services/posts": function (module, exports, require) {
-// services/posts.js — репозиторий постов: заметки vault (metadataCache) → нормализованные посты (тела не читаются).
+// services/posts.js — репозиторий постов: MetadataCache → нормализованные посты (без чтения тел).
+// На старте строим компактный индекс строковых исходящих путей + числовые счётчики входящих ссылок.
+// Не создаём два глобальных графа с Map/Set на каждое ребро; массивы путей разделяются с объектами постов.
 const { createPost } = require("model/post");
-const { toPage, backlinkMap } = require("services/notes");
+const { toPage } = require("services/notes");
 const types = require("types");
+
+const POST_CHUNK_SIZE = 256;
+const LINK_CHUNK_SIZE = 512;
+const yieldToMain = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 module.exports = function createPostsRepo({ app, config }) {
   let cache = null;
+  let byPath = new Map();
+  let positionByPath = new Map();
+  let backlinkCounts = new Map();
+  let outgoingByPath = new Map(); // path -> массив строк; массивы переиспользуются объектами постов
+  let pending = null;
+  let generation = 0;
 
-  const folderOf = (s) => String(s.folder || "").replace(/^\/+|\/+$/g, "");
+  // Правила нормализуем один раз, а не создаём массивы/строки для каждого из 15k файлов.
+  let sourceFolders = [];
+  let excludedFolders = [];
+  let excludedTags = new Set();
+  function refreshRules() {
+    sourceFolders = (config.sources || []).filter((s) => s.enabled !== false)
+      .map((s) => String(s.folder || "").replace(/^\/+|\/+$/g, ""));
+    excludedFolders = (config.excludeFolders || [])
+      .map((f) => String(f || "").replace(/^\/+|\/+$/g, "")).filter(Boolean);
+    excludedTags = new Set((config.excludeTags || []).map((t) => String(t || "").trim().replace(/^#+/, "").toLowerCase()));
+  }
+  refreshRules();
+
   function inSources(path) {
-    const act = (config.sources || []).filter((s) => s.enabled !== false);
-    if (!act.length) return true;
-    return act.some((s) => { const f = folderOf(s); return !f || path === f || path.startsWith(f + "/"); });
-  }
-  const excluded = (path) => (config.excludeFolders || []).some((f) => { f = String(f).replace(/^\/+|\/+$/g, ""); return f && (path === f || path.startsWith(f + "/")); });
-
-  function collect(force = false) {
-    if (cache && !force) return cache;
-    const back = backlinkMap(app);
-    const posts = [];
-    for (const file of app.vault.getMarkdownFiles()) {
-      if (!inSources(file.path) || excluded(file.path)) continue;
-      const post = createPost(toPage(app, file, back), config);
-      if ((config.excludeTags || []).some((t) => post.tags.includes(t))) continue;
-      post.type = types.resolve(post, null).id;
-      posts.push(post);
+    if (!sourceFolders.length) return true;
+    for (let i = 0; i < sourceFolders.length; i++) {
+      const folder = sourceFolders[i];
+      if (!folder || path === folder || path.startsWith(folder + "/")) return true;
     }
-    cache = posts;
-    return posts;
+    return false;
   }
-  return { collect, refresh: () => collect(true), markDirty: () => { cache = null; } };
+  function excluded(path) {
+    for (let i = 0; i < excludedFolders.length; i++) {
+      const folder = excludedFolders[i];
+      if (path === folder || path.startsWith(folder + "/")) return true;
+    }
+    return false;
+  }
+  const isMarkdown = (file) => !!(file && typeof file.path === "string" && file.path.toLowerCase().endsWith(".md"));
+
+  function includedPost(file, counts, outgoing) {
+    if (!isMarkdown(file) || !inSources(file.path) || excluded(file.path)) return null;
+    const post = createPost(toPage(app, file, counts, outgoing), config);
+    for (const tag of post.tags) if (excludedTags.has(tag)) return null;
+    post.type = types.resolve(post, null).id;
+    return post;
+  }
+
+  function linkTargetsFor(path, resolved) {
+    return Object.keys((resolved || {})[path] || {}).filter((target) => target && target !== path);
+  }
+
+  function makeLinkIndexSync(ignoredSources = null) {
+    const resolved = (app.metadataCache && app.metadataCache.resolvedLinks) || {};
+    const counts = new Map();
+    const outgoing = new Map();
+    for (const from of Object.keys(resolved)) {
+      if (ignoredSources && ignoredSources.has(from)) continue;
+      const targets = linkTargetsFor(from, resolved);
+      if (targets.length) outgoing.set(from, targets);
+      for (const to of targets) counts.set(to, (counts.get(to) || 0) + 1);
+    }
+    return { backlinkCounts: counts, outgoingByPath: outgoing };
+  }
+
+  async function makeLinkIndexAsync(isCancelled, ignoredSources = null) {
+    const resolved = (app.metadataCache && app.metadataCache.resolvedLinks) || {};
+    const paths = Object.keys(resolved);
+    const counts = new Map();
+    const outgoing = new Map();
+    for (let i = 0; i < paths.length; i++) {
+      if (isCancelled()) return null;
+      const from = paths[i];
+      if (!ignoredSources || !ignoredSources.has(from)) {
+        const targets = linkTargetsFor(from, resolved);
+        if (targets.length) outgoing.set(from, targets);
+        for (const to of targets) counts.set(to, (counts.get(to) || 0) + 1);
+      }
+      if ((i + 1) % LINK_CHUNK_SIZE === 0) await yieldToMain();
+    }
+    return { backlinkCounts: counts, outgoingByPath: outgoing };
+  }
+
+  function addFile(file, counts, outgoing, posts, lookup, positions) {
+    const post = includedPost(file, counts, outgoing);
+    if (!post) return;
+    positions.set(post.path, posts.length);
+    posts.push(post);
+    lookup.set(post.path, post);
+  }
+
+  function buildSync() {
+    const links = makeLinkIndexSync();
+    const posts = [], lookup = new Map(), positions = new Map();
+    for (const file of app.vault.getMarkdownFiles()) addFile(file, links.backlinkCounts, links.outgoingByPath, posts, lookup, positions);
+    return { posts, lookup, positions, ...links };
+  }
+
+  async function buildAsync(isCancelled) {
+    const files = app.vault.getMarkdownFiles();
+    const links = await makeLinkIndexAsync(isCancelled);
+    if (!links || isCancelled()) return null;
+    const posts = [], lookup = new Map(), positions = new Map();
+    for (let i = 0; i < files.length; i++) {
+      if (isCancelled()) return null;
+      addFile(files[i], links.backlinkCounts, links.outgoingByPath, posts, lookup, positions);
+      if ((i + 1) % POST_CHUNK_SIZE === 0) await yieldToMain();
+    }
+    return { posts, lookup, positions, ...links };
+  }
+
+  function store(result) {
+    cache = result.posts;
+    byPath = result.lookup;
+    positionByPath = result.positions;
+    backlinkCounts = result.backlinkCounts;
+    outgoingByPath = result.outgoingByPath;
+    return cache;
+  }
+
+  // Синхронный API оставлен для обратной совместимости и тестов. Интерфейс использует collectAsync().
+  function collect(force = false) {
+    if (force) markDirty();
+    if (cache) return cache;
+    return store(buildSync());
+  }
+
+  function collectAsync(force = false) {
+    if (force) markDirty();
+    if (cache) return Promise.resolve(cache);
+    if (pending) return pending;
+
+    const run = generation;
+    let task;
+    task = (async () => {
+      const result = await buildAsync(() => run !== generation);
+      if (run !== generation || !result) {
+        if (pending === task) pending = null;
+        return collectAsync();
+      }
+      return store(result);
+    })().finally(() => { if (pending === task) pending = null; });
+    pending = task;
+    return task;
+  }
+
+  function removePath(path) {
+    const index = positionByPath.get(path);
+    if (index == null) return false;
+    cache.splice(index, 1);
+    byPath.delete(path);
+    positionByPath.delete(path);
+    for (let i = index; i < cache.length; i++) positionByPath.set(cache[i].path, i);
+    return true;
+  }
+
+  function changeBacklinkCounts(oldTargets, nextTargets, affectedTargets) {
+    const oldSet = oldTargets instanceof Set ? oldTargets : new Set(oldTargets || []);
+    const nextSet = nextTargets instanceof Set ? nextTargets : new Set(nextTargets || []);
+    for (const target of oldSet) {
+      if (nextSet.has(target)) continue;
+      const next = Math.max(0, (backlinkCounts.get(target) || 0) - 1);
+      if (next) backlinkCounts.set(target, next); else backlinkCounts.delete(target);
+      affectedTargets.add(target);
+    }
+    for (const target of nextSet) {
+      if (oldSet.has(target)) continue;
+      backlinkCounts.set(target, (backlinkCounts.get(target) || 0) + 1);
+      affectedTargets.add(target);
+    }
+  }
+
+  // Применяет пачку событий Obsidian/Syncthing к уже построенному списку.
+  // Для обычного modify меняются только счётчики затронутых целей; полный проход по resolvedLinks
+  // нужен только для структурных событий create/delete/rename, когда Obsidian мог переразрешить ссылки.
+  async function applyChanges({ upsertPaths = [], deletePaths = [], rebuildLinks = false } = {}) {
+    if (!cache) {
+      markDirty();
+      return { applied: false, upserted: 0, deleted: 0 };
+    }
+
+    const run = generation;
+    const upserts = new Set(upsertPaths || []);
+    const deletes = new Set(deletePaths || []);
+    for (const path of deletes) upserts.delete(path);
+    const affectedTargets = new Set();
+
+    if (rebuildLinks) {
+      const links = await makeLinkIndexAsync(() => run !== generation, deletes);
+      if (!links || run !== generation) return { applied: false, upserted: 0, deleted: 0 };
+      backlinkCounts = links.backlinkCounts;
+      outgoingByPath = links.outgoingByPath;
+      // При создании/переименовании Obsidian может заново разрешить ссылки из других заметок.
+      // Обновляем карточки только там, где изменились исходящие пути; их массивы разделяются с индексом.
+      for (const oldPost of cache.slice()) {
+        if (upserts.has(oldPost.path) || deletes.has(oldPost.path)) continue;
+        const nextTargets = outgoingByPath.get(oldPost.path) || [];
+        const previous = oldPost.outlinkPaths || [];
+        const same = previous.length === nextTargets.length && previous.every((target, i) => target === nextTargets[i]);
+        if (same) {
+          oldPost.outlinkPaths = nextTargets;
+          oldPost.links = nextTargets.length;
+          oldPost.backlinks = backlinkCounts.get(oldPost.path) || 0;
+          continue;
+        }
+        const file = app.vault.getAbstractFileByPath(oldPost.path);
+        const updated = includedPost(file, backlinkCounts, outgoingByPath);
+        const oldIndex = positionByPath.get(oldPost.path);
+        if (!updated) {
+          removePath(oldPost.path);
+        } else if (oldIndex != null) {
+          cache[oldIndex] = updated;
+          byPath.set(oldPost.path, updated);
+        }
+      }
+    } else {
+      const resolved = (app.metadataCache && app.metadataCache.resolvedLinks) || {};
+      for (const path of new Set([...upserts, ...deletes])) {
+        const oldTargets = outgoingByPath.get(path) || [];
+        const nextTargets = deletes.has(path) ? [] : linkTargetsFor(path, resolved);
+        changeBacklinkCounts(oldTargets, nextTargets, affectedTargets);
+        if (nextTargets.length) outgoingByPath.set(path, nextTargets); else outgoingByPath.delete(path);
+      }
+    }
+
+    let upserted = 0, deleted = 0;
+    for (const path of deletes) if (removePath(path)) deleted++;
+
+    for (const path of upserts) {
+      if (run !== generation) return { applied: false, upserted, deleted };
+      const file = app.vault.getAbstractFileByPath(path);
+      const post = includedPost(file, backlinkCounts, outgoingByPath);
+      const oldIndex = positionByPath.get(path);
+      if (!post) {
+        if (removePath(path)) deleted++;
+        continue;
+      }
+      if (oldIndex == null) {
+        positionByPath.set(path, cache.length);
+        cache.push(post);
+      } else {
+        cache[oldIndex] = post;
+      }
+      byPath.set(path, post);
+      upserted++;
+    }
+
+    // Обновляем backlink-счётчики заметок, на которые указывал изменённый документ.
+    if (!rebuildLinks) {
+      for (const path of affectedTargets) {
+        const post = byPath.get(path);
+        if (post) post.backlinks = backlinkCounts.get(path) || 0;
+      }
+    }
+    return { applied: true, upserted, deleted, affected: affectedTargets.size };
+  }
+
+  function markDirty() {
+    generation++;
+    cache = null;
+    byPath = new Map();
+    positionByPath = new Map();
+    backlinkCounts = new Map();
+    outgoingByPath = new Map();
+    pending = null;
+    refreshRules();
+  }
+
+  return {
+    collect,
+    collectAsync,
+    find: (path) => byPath.get(path) || null,
+    applyChanges,
+    refresh: () => { markDirty(); },
+    markDirty,
+    isCached: () => !!cache,
+    cacheStats: () => ({ posts: cache ? cache.length : 0, backlinkTargets: backlinkCounts.size, linkSources: outgoingByPath.size }),
+  };
 };
 
 },
@@ -2588,7 +3312,7 @@ module.exports = function createCard(ctx, post) {
     let body = frame();
     if (!loaded) body.append(h("div", { class: "sf-skeleton" }, h("i"), h("i"), h("i")));
     try {
-      const feats = await ctx.content.load(post);
+      const feats = await ctx.content.load(post, ctx.config);
       if (!feats) return;
       const before = post.type;
       post.type = types.resolve(post, feats).id;
@@ -2599,6 +3323,10 @@ module.exports = function createCard(ctx, post) {
     } catch (e) {
       console.error("[journal-stream] карточка", post.path, e);
       body.append(h("div", { class: "sf-media-missing" }, "Не удалось прочитать заметку"));
+    } finally {
+      // DOM уже содержит отрисованное тело; не удерживаем полный Markdown в объекте поста.
+      // Если поиск понадобится позже, он прочитает заметку через cachedRead().
+      post.feats = null;
     }
   }
   el.sfReady = hydrate();
@@ -2623,7 +3351,7 @@ module.exports = function cardFooter(ctx, post) {
     h("div", { class: "sf-card__tags" }, tags.map((t) => chip({ text: "#" + t, active: active.has(t), onClick: () => ctx.actions.tagClick(t), title: "Фильтр по тегу на этой странице" })), post.tags.length > 6 && h("span", { class: "sf-card__tagmore" }, `+${post.tags.length - 6}`)),
     h("div", { class: "sf-card__stats" },
       bl > 0 && h("span", { class: "sf-card__backlinks", title: "Входящие ссылки" }, icon("back", { size: 12 }), `${bl} ${plural(bl, ["бэклинк", "бэклинка", "бэклинков"])}`),
-      post.feats && h("span", { class: "sf-card__read" }, `${post.feats.readMin} мин`),
+      post.readMin && h("span", { class: "sf-card__read" }, `${post.readMin} мин`),
       iconButton({ name: "arrowUpRight", title: "Открыть заметку", onClick: (e) => ctx.openNote(post.path, e) })));
 };
 
@@ -2700,7 +3428,7 @@ module.exports = function presetCard(ctx, preset, posts, { hero = false } = {}) 
     const preview = list.slice(0, expanded ? 8 : 3);
     const rows = preview.map((p) => {
       const r = richLink(ctx, p);
-      ctx.content.load(p).then((feats) => feats && r.setExcerpt(snippet(feats.text, 170))).catch(() => {});
+      ctx.content.load(p, ctx.config).then((feats) => feats && r.setExcerpt(snippet(feats.text, 170))).catch(() => {});
       return r;
     });
     el.append(
@@ -2904,7 +3632,7 @@ module.exports = function createNotePopup(ctx) {
     const { app } = ctx;
     return app.vault.getAbstractFileByPath(linktext) || (app.metadataCache.getFirstLinkpathDest && app.metadataCache.getFirstLinkpathDest(String(linktext).split("#")[0], source || "")) || null;
   };
-  const postOf = (path) => (ctx.repo.collect().find((p) => p.path === path) || null);
+  const postOf = (path) => ctx.repo.find(path);
 
   function close() {
     if (!win) return;
@@ -3229,6 +3957,12 @@ module.exports = function feed(ctx, { posts, layout, page }) {
 
   if (!posts.length) {
     const st = ctx.store.get(), act = [];
+    const searchState = ctx.searchStatus && ctx.searchStatus.state;
+    if (String((st.filter && st.filter.text) || "").trim() && searchState && searchState.running && searchState.phase === "search") {
+      const progress = searchState.total ? `Проверено ${searchState.completed || 0} из ${searchState.total} заметок` : "Проверяем заметки";
+      wrap.append(empty({ title: "Ищем совпадения…", hint: progress }));
+      return wrap;
+    }
     if (st.quick !== "all") act.push("режим «" + ({ today: "В этот день", random: "Рандомные", favorites: "Избранное" }[st.quick] || st.quick) + "»");
     act.push(...toTokens(st.filter).filter((t) => t.t !== "paren" && t.t !== "op").map((t) => t.v));
     wrap.append(empty({ title: "Ничего не найдено", hint: act.length ? "Сейчас применено: " + act.join(" · ") : "В выбранных источниках нет заметок.", action: h("button", { type: "button", class: "sf-btn", onClick: () => ctx.actions.resetFilter() }, "Сбросить фильтры") }));
@@ -3740,20 +4474,18 @@ module.exports = function quickbar(ctx, { posts }) {
 
 },
 "ui/filters/search-bar": function (module, exports, require) {
-// ui/filters/search-bar.js — поиск по названию или тексту + диапазон дат (от и до).
-// Три параметра независимы: изменение ЛЮБОГО из них сразу применяет фильтр (текст — с задержкой 0,1 с, даты — мгновенно).
-// Индексация текстов идёт в фоне (autoIndex) или при первом фокусе; пока она не закончилась, рядом виден прогресс.
+// ui/filters/search-bar.js — поиск по названию, тегам и тексту + диапазон дат.
+// Полнотекстовый поиск ленивый: чтение тел запускается только после ввода запроса.
 const { h } = require("lib/dom");
 const { icon } = require("lib/icons");
 const { debounce } = require("lib/async");
 
 module.exports = function searchBar(ctx, { posts, placeholder = "Поиск по названию или тексту…", cls = "" }) {
   const status = h("span", { class: "sf-search__status" });
-  const apply = debounce((v) => ctx.actions.setFilter({ text: v }), 100);
+  const apply = debounce((v) => ctx.actions.setFilter({ text: v }), 220);
   const f0 = ctx.store.get().filter;
 
   const input = h("input", { class: "sf-input", type: "search", placeholder, value: f0.text || "", enterkeyhint: "search",
-    onFocus: () => ctx.indexer.ensure(posts),
     onInput: (e) => { clearBtn.style.display = e.target.value ? "" : "none"; apply(e.target.value); },
     onKeydown: (e) => { if (e.key === "Escape") { input.value = ""; clearBtn.style.display = "none"; ctx.actions.setFilter({ text: "" }); } } });
   const clearBtn = h("button", { type: "button", class: "sf-search__clear", title: "Очистить", style: { display: input.value ? "" : "none" }, onClick: () => { input.value = ""; clearBtn.style.display = "none"; ctx.actions.setFilter({ text: "" }); } }, icon("x", { size: 13 }));
@@ -3774,9 +4506,26 @@ module.exports = function searchBar(ctx, { posts, placeholder = "Поиск по
     h("div", { class: "sf-daterange", role: "group", "aria-label": "Диапазон дат" }, from.el, to.el, datesClear),
     status);
 
-  const showStatus = (s) => { status.textContent = s.running ? `индексация ${s.i}/${s.n}` : ""; status.title = s.running ? "Пока тексты не проиндексированы, поиск идёт по заголовкам и тегам" : ""; };
-  showStatus(ctx.indexer.status());
-  const offIndex = ctx.indexer.onChange(showStatus);
+  let searchState = ctx.searchStatus ? ctx.searchStatus.state : { running: false };
+  let indexState = ctx.indexer.status();
+  const showStatus = () => {
+    if (searchState.running) {
+      const label = searchState.phase === "analysis" ? "анализ" : "поиск";
+      const progress = searchState.total ? `${searchState.completed || 0}/${searchState.total}` : "…";
+      const found = Number.isFinite(searchState.results) ? ` · ${searchState.results} найдено` : "";
+      status.textContent = `${label} ${progress}${found}`;
+      status.title = searchState.phase === "analysis" ? "Анализ содержимого для выбранного фильтра" : "Чтение содержимого подходящих заметок; полный текст не сохраняется в кэш плагина";
+    } else if (indexState.running) {
+      status.textContent = `анализ ${indexState.i}/${indexState.n}`;
+      status.title = "Фоновый анализ признаков карточек";
+    } else {
+      status.textContent = "";
+      status.title = "";
+    }
+  };
+  showStatus();
+  const offIndex = ctx.indexer.onChange((s) => { indexState = s; showStatus(); });
+  const offSearch = ctx.searchStatus ? ctx.searchStatus.subscribe((s) => { searchState = s; showStatus(); }) : () => {};
   // внешний сброс фильтра (формула, «Сбросить», подборка) → синхронизируем поля
   const offStore = ctx.store.subscribe((s) => {
     const f = s.filter;
@@ -3785,7 +4534,7 @@ module.exports = function searchBar(ctx, { posts, placeholder = "Поиск по
     if (to.field.value !== (f.dateTo || "")) to.field.value = f.dateTo || "";
     syncDates();
   }, ["filter"]);
-  return { el, dispose: () => { offIndex(); offStore(); } };
+  return { el, dispose: () => { offIndex(); offSearch(); offStore(); } };
 };
 
 },
@@ -4168,7 +4917,7 @@ module.exports = function longest(ctx, posts, { top = 10, now = Date.now() } = {
   const el = h("div", { class: "sf-card-block sf-longest" },
     h("div", { class: "sf-block__head" }, h("div", null, h("h3", { class: "sf-block__title" }, "Самые длинные записи"), sub), tabs), list);
 
-  const wordsOf = (p) => p.words || 0, sizeLine = (p) => `${fmtDateTime(p.ts, p.hasTime)} · ${fmtNum(p.words)} ${plural(p.words, ["слово", "слова", "слов"])} · ${p.feats ? p.feats.readMin : Math.max(1, Math.round(p.words / 200))} мин`;
+  const wordsOf = (p) => p.words || 0, sizeLine = (p) => `${fmtDateTime(p.ts, p.hasTime)} · ${fmtNum(p.words)} ${plural(p.words, ["слово", "слова", "слов"])} · ${p.readMin || (p.feats && p.feats.readMin) || Math.max(1, Math.round(p.words / 200))} мин`;
   const row = (p, label, max) => h("li", { class: "sf-longest__row" },
     h("button", { type: "button", class: "sf-longest__btn", onClick: (e) => ctx.openNote(p.path, e) },
       h("span", { class: ["sf-longest__n", label.length > 2 && "is-year"] }, label),
@@ -4190,7 +4939,7 @@ module.exports = function longest(ctx, posts, { top = 10, now = Date.now() } = {
     clear(list);
     if (!cand.length) { list.append(h("li", { class: "sf-muted" }, "Пока нечего показать.")); return; }
     list.append(...cand.slice(0, top).map(() => h("li", { class: "sf-longest__row sf-longest__row--skel" }, h("i"))));
-    await ctx.content.preload(cand);
+    await ctx.content.preload(cand, null, ctx.config);
     if (dead || my !== token) return;
     clear(list);
     if (mode === "years") {
@@ -4322,20 +5071,134 @@ const { icon } = require("lib/icons");
 const pipeline = require("filters/pipeline");
 const richLink = require("ui/common/rich-link");
 const { fmtNum } = require("lib/ru");
+const { norm } = require("lib/search");
 
 module.exports = function livePreview(ctx, posts) {
   const el = h("section", { class: "sf-livepreview" });
-  function draw() {
+  let generation = 0;
+  let featureGeneration = 0;
+  let featureKey = null;
+  let featurePendingKey = null;
+  let disposed = false;
+  let activeKey = null;
+  let activeMatches = null;
+
+  function keyOf(state) {
+    const f = state.filter || {};
+    const base = {
+      any: f.any || [], all: f.all || [], not: f.not || [], attrs: f.attrs || [],
+      types: f.types || [], sources: f.sources || [], period: f.period || "all",
+      day: f.day || "", dateFrom: f.dateFrom || "", dateTo: f.dateTo || "",
+      minBacklinks: f.minBacklinks || 0,
+    };
+    return norm(String(f.text || "").trim()) + "\u0000" + JSON.stringify(base);
+  }
+
+  function bodyFeatureRequest(state) {
+    const f = state.filter || {};
+    const bodyAttrs = (f.attrs || []).filter((a) => a === "quote" || a === "link");
+    const bodyTypes = (f.types || []).filter((t) => t === "quote" || t === "link");
+    if (!bodyAttrs.length && !bodyTypes.length) return null;
+    const coarseFilter = {
+      ...f,
+      attrs: (f.attrs || []).filter((a) => a !== "quote" && a !== "link"),
+      types: (f.types || []).filter((t) => t !== "quote" && t !== "link"),
+      text: "",
+    };
+    const candidates = pipeline.searchCandidates(posts, { ...state, filter: coarseFilter }, { config: ctx.config, flags: ctx.flags });
+    const key = JSON.stringify({
+      any: coarseFilter.any || [], all: coarseFilter.all || [], not: coarseFilter.not || [],
+      attrs: coarseFilter.attrs || [], types: coarseFilter.types || [], sources: coarseFilter.sources || [],
+      period: coarseFilter.period || "all", day: coarseFilter.day || "", dateFrom: coarseFilter.dateFrom || "",
+      dateTo: coarseFilter.dateTo || "", minBacklinks: coarseFilter.minBacklinks || 0, bodyAttrs, bodyTypes,
+    });
+    return { key, candidates };
+  }
+
+  function render(textMatches, pending = false, pendingLabel = "Поиск…") {
     clear(el);
     const t0 = performance.now();
-    const { list } = pipeline.run(posts, ctx.store.get(), { config: ctx.config, flags: ctx.flags });
+    const { list } = pipeline.run(posts, ctx.store.get(), { config: ctx.config, flags: ctx.flags, textMatches });
     const ms = Math.max(0.1, performance.now() - t0).toFixed(1);
     el.append(
-      h("div", { class: "sf-livepreview__head" }, h("span", { class: "sf-counter" }, h("span", { class: "sf-counter__dot" }), `Найдено: ${fmtNum(list.length)}`), h("span", { class: "sf-muted" }, icon("clock", { size: 12 }), ` ${ms} мс`)),
-      h("div", { class: "sf-livepreview__list" }, list.slice(0, 6).map((p) => richLink(ctx, p)), !list.length && h("span", { class: "sf-muted" }, "Ничего не найдено")));
+      h("div", { class: "sf-livepreview__head" },
+        h("span", { class: "sf-counter" }, h("span", { class: "sf-counter__dot" }), pending ? pendingLabel : `Найдено: ${fmtNum(list.length)}`),
+        h("span", { class: "sf-muted" }, icon("clock", { size: 12 }), ` ${ms} мс`)),
+      h("div", { class: "sf-livepreview__list" }, list.slice(0, 6).map((p) => richLink(ctx, p)), !pending && !list.length && h("span", { class: "sf-muted" }, "Ничего не найдено")));
   }
+
+  function ensureBodyFeatures(request) {
+    if (!request) {
+      if (featurePendingKey !== null) { featureGeneration++; featurePendingKey = null; }
+      return false;
+    }
+    if (request.key === featureKey) return false;
+    if (request.key === featurePendingKey) return true;
+
+    featureGeneration++;
+    // Отменяем предпросмотр старого набора условий, пока вычисляются признаки тела.
+    generation++;
+    activeKey = null;
+    activeMatches = null;
+    const my = featureGeneration;
+    featurePendingKey = request.key;
+    render(null, true, "Анализ…");
+    ctx.content.pendingAsync(request.candidates, ctx.config, () => my !== featureGeneration).then((pending) => {
+      if (my !== featureGeneration || !pending) return null;
+      return ctx.content.preload(pending, null, ctx.config, true, () => my !== featureGeneration);
+    }).then(() => {
+      if (my !== featureGeneration || disposed || ctx.destroyed) return;
+      featureKey = request.key;
+      featurePendingKey = null;
+      draw();
+    }).catch((e) => {
+      if (my !== featureGeneration) return;
+      console.warn("[journal-stream] анализ фильтра предпросмотра", e);
+      featureKey = request.key;
+      featurePendingKey = null;
+      draw();
+    });
+    return true;
+  }
+
+  function draw() {
+    if (disposed) return;
+    const state = ctx.store.get();
+    if (ensureBodyFeatures(bodyFeatureRequest(state))) return;
+
+    const query = String((state.filter && state.filter.text) || "").trim();
+    if (!query) {
+      generation++;
+      activeKey = null;
+      activeMatches = null;
+      render(null);
+      return;
+    }
+    const key = keyOf(state);
+    if (key === activeKey) {
+      if (activeMatches) render(activeMatches);
+      return;
+    }
+    activeKey = key;
+    activeMatches = null;
+    const my = ++generation;
+    const candidates = pipeline.searchCandidates(posts, state, { config: ctx.config, flags: ctx.flags });
+    render(null, true);
+    ctx.content.search(candidates, query, () => my !== generation).then(({ matches }) => {
+      if (my !== generation || disposed || ctx.destroyed) return;
+      activeMatches = matches;
+      render(activeMatches);
+    }).catch((e) => {
+      if (my !== generation || disposed) return;
+      console.warn("[journal-stream] поиск предпросмотра", e);
+      activeMatches = new Set();
+      render(activeMatches);
+    });
+  }
+
   draw();
-  return { el, dispose: ctx.store.subscribe(draw, ["filter", "quick", "seed"]) };
+  const off = ctx.store.subscribe(draw, ["filter", "quick", "seed"]);
+  return { el, dispose: () => { disposed = true; generation++; featureGeneration++; off(); } };
 };
 
 },
@@ -4385,7 +5248,9 @@ const { SORTS, sortDef, presetStats, sortPresets } = require("lib/preset-sort");
 module.exports = {
   id: "collections", title: "Подборки", icon: "star",
   async render(ctx, el) {
-    const posts = ctx.repo.collect(), list = ctx.presets.list(), ui = () => ctx.db.data.ui || {};
+    const posts = await ctx.repo.collectAsync();
+    if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
+    const list = ctx.presets.list(), ui = () => ctx.db.data.ui || {};
     let sortId = SORTS.some((x) => x.id === ui().collSort) ? ui().collSort : "manual", dir = ui().collDir === "desc" || ui().collDir === "asc" ? ui().collDir : sortDef(sortId).def;
     // показатели считаем один раз; сортировка меняет только порядок плиток
     const env = { config: ctx.config, flags: ctx.flags }, seed = 1;
@@ -4425,8 +5290,11 @@ module.exports = {
 
 },
 "views/feed-view": function (module, exports, require) {
-// views/feed-view.js — фабрика экранов-лент (Лента, Бенто): тулбар (поиск, подборки) + быстрые режимы + фильтры + лента.
+// views/feed-view.js — фабрика экранов-лент (Лента, Бенто).
+// Полнотекстовый поиск выполняется лениво: сначала фильтры по MetadataCache,
+// затем cachedRead только для оставшихся кандидатов. Тела заметок не сохраняются.
 const { h, clear } = require("lib/dom");
+const { norm } = require("lib/search");
 const toolbar = require("ui/feed/toolbar");
 const quickbar = require("ui/filters/quickbar");
 const filterPanel = require("ui/filters/filter-panel");
@@ -4439,10 +5307,29 @@ module.exports = function createFeedView({ id, title, icon, fixedLayout }) {
     id, title, icon,
     async render(ctx, el) {
       const { store, config } = ctx;
-      const posts = ctx.repo.collect();
+      const posts = await ctx.repo.collectAsync();
+      if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
 
       const refresh = () => { ctx.repo.refresh(); ctx.content.clear(); ctx.indexer.reset(); ctx.reload(); };
-      // Мобильная версия: освобождаем экран — только «Фильтры» (всё в модальном окне) и краткая сводка; иначе — шапка, режимы, панель.
+      const env = { config, flags: ctx.flags };
+
+      // Небольшой канал состояния для поля поиска (не индексатор заметок).
+      const searchListeners = new Set();
+      ctx.searchStatus = {
+        state: { running: false, completed: 0, total: 0 },
+        set(next) {
+          this.state = { ...this.state, ...next };
+          searchListeners.forEach((cb) => cb(this.state));
+        },
+        subscribe(cb) {
+          searchListeners.add(cb);
+          cb(this.state);
+          return () => searchListeners.delete(cb);
+        },
+      };
+      const searchStatus = ctx.searchStatus;
+
+      // Мобильная версия: только «Фильтры»; на десктопе — шапка и панели.
       const mobile = !!(ctx.rootEl && ctx.rootEl.classList.contains("is-mobile"));
       const top = mobile
         ? (() => { const b = mobileBar(ctx, { posts, withLayouts: !fixedLayout, onRefresh: refresh }); return { els: [b.el], setCount: b.setCount, dispose: b.dispose }; })()
@@ -4456,30 +5343,220 @@ module.exports = function createFeedView({ id, title, icon, fixedLayout }) {
 
       let current = null;
       let keepTimer = null;
-      function drawFeed() {
+      let searchGeneration = 0;
+      let featureGeneration = 0;
+      let featureKey = null;
+      let featurePendingKey = null;
+      let disposed = false;
+      let searchKey = null;
+      let searchMatches = null;
+      let partialRenderTimer = null;
+      let lastPartialRenderCount = -1;
+
+      function clearPartialRender() {
+        if (partialRenderTimer !== null) clearTimeout(partialRenderTimer);
+        partialRenderTimer = null;
+        lastPartialRenderCount = -1;
+      }
+
+      function schedulePartialRender(myGeneration, matches) {
+        if (myGeneration !== searchGeneration || disposed || ctx.destroyed) return;
+        searchMatches = matches;
+        if (partialRenderTimer !== null) return;
+        partialRenderTimer = setTimeout(() => {
+          partialRenderTimer = null;
+          if (myGeneration !== searchGeneration || disposed || ctx.destroyed) return;
+          const count = searchMatches ? searchMatches.size : 0;
+          if (count !== lastPartialRenderCount) {
+            lastPartialRenderCount = count;
+            renderFeed(searchMatches);
+          }
+        }, 180);
+      }
+
+      function renderFeed(textMatches) {
         const s = store.get();
-        // Пока лента перестраивается, держим прежнюю высоту — иначе страница «схлопывается» и прокрутка прыгает вверх.
+        // Пока лента перестраивается, держим прежнюю высоту — иначе прокрутка прыгает.
         const prevH = region.offsetHeight;
-        if (prevH) { region.style.minHeight = prevH + "px"; clearTimeout(keepTimer); keepTimer = setTimeout(() => { region.style.minHeight = ""; }, 700); }
-        const { list } = pipeline.run(posts, s, { config, flags: ctx.flags });
+        if (prevH) {
+          region.style.minHeight = prevH + "px";
+          clearTimeout(keepTimer);
+          keepTimer = setTimeout(() => { region.style.minHeight = ""; }, 700);
+        }
+        const { list } = pipeline.run(posts, s, { ...env, textMatches });
         top.setCount(list.length);
-        ctx.navList = list.map((p) => p.path);   // для кнопок «вперёд/назад» в окне просмотра заметки
+        ctx.navList = list.map((p) => p.path);
         if (current && current.sfDispose) current.sfDispose();
         clear(region);
         current = feed(ctx, { posts: list, layout: fixedLayout || s.layout, page: s.page });
         region.append(current);
       }
-      drawFeed();
-      let unsub = store.subscribe(drawFeed, ["filter", "quick", "seed", "layout", "page"]);
 
-      // Фоновая индексация текстов (поиск по тексту, точные типы/цитаты): сразу при deepScan, иначе — когда браузер свободен
-      if (config.deepScan || config.autoIndex !== false) {
-        const start = () => ctx.indexer.ensure(posts).then(drawFeed).catch((e) => console.warn("[journal-stream] индексация", e));
-        const t = setTimeout(start, config.deepScan ? 0 : 600);
-        const prev = unsub;
-        unsub = () => { clearTimeout(t); prev(); };
+      // Ключ зависит только от запроса и фильтров, сокращающих список кандидатов.
+      // Сортировка, раскладка и пагинация не требуют повторного чтения Markdown.
+      function makeSearchKey(state) {
+        const f = state.filter || {};
+        const candidateFilter = {
+          any: f.any || [], all: f.all || [], not: f.not || [], attrs: f.attrs || [],
+          types: f.types || [], sources: f.sources || [], period: f.period || "all",
+          day: f.day || "", dateFrom: f.dateFrom || "", dateTo: f.dateTo || "",
+          minBacklinks: f.minBacklinks || 0,
+        };
+        return norm(String(f.text || "").trim()) + "\u0000" + JSON.stringify(candidateFilter);
       }
-      return () => { ctx.navList = null; clearTimeout(keepTimer); unsub(); if (current && current.sfDispose) current.sfDispose(); top.dispose(); };
+
+      function bodyFeatureRequest(state) {
+        const f = state.filter || {};
+        const bodyAttrs = (f.attrs || []).filter((a) => a === "quote" || a === "link");
+        const bodyTypes = (f.types || []).filter((t) => t === "quote" || t === "link");
+        if (!bodyAttrs.length && !bodyTypes.length) return null;
+        // Эти признаки нельзя достоверно определить только по MetadataCache.
+        // Убираем их на время отбора кандидатов и анализируем тела только после явного выбора.
+        const coarseFilter = {
+          ...f,
+          attrs: (f.attrs || []).filter((a) => a !== "quote" && a !== "link"),
+          types: (f.types || []).filter((t) => t !== "quote" && t !== "link"),
+          text: "",
+        };
+        const candidates = pipeline.searchCandidates(posts, { ...state, filter: coarseFilter }, env);
+        const key = JSON.stringify({
+          any: coarseFilter.any || [], all: coarseFilter.all || [], not: coarseFilter.not || [],
+          attrs: coarseFilter.attrs || [], types: coarseFilter.types || [], sources: coarseFilter.sources || [],
+          period: coarseFilter.period || "all", day: coarseFilter.day || "", dateFrom: coarseFilter.dateFrom || "",
+          dateTo: coarseFilter.dateTo || "", minBacklinks: coarseFilter.minBacklinks || 0,
+          bodyAttrs, bodyTypes,
+        });
+        return { key, candidates };
+      }
+
+      function ensureBodyFeatures(request) {
+        if (!request) {
+          if (featurePendingKey !== null) { featureGeneration++; featurePendingKey = null; }
+          return false;
+        }
+        if (request.key === featureKey) return false;
+        if (request.key === featurePendingKey) return true;
+
+        featureGeneration++;
+        // Любой уже запущенный полнотекстовый поиск устарел относительно новых условий.
+        searchGeneration++;
+        clearPartialRender();
+        searchKey = null;
+        searchMatches = null;
+        const my = featureGeneration;
+        featurePendingKey = request.key;
+        searchStatus.set({ running: true, phase: "analysis", completed: 0, total: request.candidates.length });
+        ctx.content.pendingAsync(request.candidates, config, () => my !== featureGeneration).then((pending) => {
+          if (my !== featureGeneration || !pending) return null;
+          return ctx.content.preload(pending, (completed, total) => {
+            if (my === featureGeneration) searchStatus.set({ running: true, phase: "analysis", completed, total });
+          }, config, true, () => my !== featureGeneration);
+        }).then(() => {
+          if (my !== featureGeneration || disposed || ctx.destroyed) return;
+          featureKey = request.key;
+          featurePendingKey = null;
+          searchStatus.set({ running: false, phase: "analysis", completed: request.candidates.length, total: request.candidates.length });
+          drawFeed();
+        }).catch((e) => {
+          if (my !== featureGeneration) return;
+          console.warn("[journal-stream] анализ для фильтра", e);
+          featurePendingKey = null;
+          // Не зацикливаем повторный запуск; показываем то, что известно по метаданным.
+          featureKey = request.key;
+          searchStatus.set({ running: false, phase: "analysis", completed: 0, total: request.candidates.length });
+          drawFeed();
+        });
+        return true;
+      }
+
+      function drawFeed() {
+        if (disposed) return;
+        const s = store.get();
+        if (ensureBodyFeatures(bodyFeatureRequest(s))) return;
+        const query = String((s.filter && s.filter.text) || "").trim();
+        if (!query) {
+          // Отмена незавершённого запроса и обычная быстрая отрисовка без чтения тел.
+          searchGeneration++;
+          clearPartialRender();
+          searchKey = null;
+          searchMatches = null;
+          searchStatus.set({ running: false, completed: 0, total: 0, results: 0 });
+          renderFeed(null);
+          return;
+        }
+
+        const key = makeSearchKey(s);
+        if (key === searchKey) {
+          // Поиск уже завершён: менялись только раскладка/сортировка/страница.
+          if (searchMatches) renderFeed(searchMatches);
+          return; // либо тот же запрос ещё выполняется — не запускаем его повторно
+        }
+
+        searchKey = key;
+        clearPartialRender();
+        searchMatches = new Set();
+        const myGeneration = ++searchGeneration;
+        const candidates = pipeline.searchCandidates(posts, s, env);
+        searchStatus.set({ running: true, phase: "search", completed: 0, total: candidates.length, results: 0 });
+        // Не оставляем на экране результаты предыдущего запроса: показываем состояние поиска.
+        renderFeed(searchMatches);
+
+        ctx.content.search(candidates, query, () => myGeneration !== searchGeneration, (completed, total, failed, matches) => {
+          if (myGeneration !== searchGeneration) return;
+          searchStatus.set({ running: true, phase: "search", completed, total, failed, results: matches ? matches.size : 0 });
+          schedulePartialRender(myGeneration, matches || searchMatches);
+        }).then(({ matches }) => {
+          if (myGeneration !== searchGeneration || disposed || ctx.destroyed) return;
+          clearPartialRender();
+          searchMatches = matches;
+          searchStatus.set({ running: false, phase: "search", completed: candidates.length, total: candidates.length, results: matches.size });
+          renderFeed(searchMatches);
+        }).catch((e) => {
+          if (myGeneration !== searchGeneration) return;
+          clearPartialRender();
+          console.warn("[journal-stream] полнотекстовый поиск", e);
+          searchMatches = new Set();
+          searchStatus.set({ running: false, completed: candidates.length, total: candidates.length });
+          renderFeed(searchMatches);
+        });
+      }
+
+      drawFeed();
+      const unsub = store.subscribe(drawFeed, ["filter", "quick", "seed", "layout", "page"]);
+
+      // Полный анализ всех тел оставлен только как явная настройка для точного определения
+      // контентных типов/атрибутов. Он больше не нужен для полнотекстового поиска.
+      if (config.deepScan) {
+        let cancelled = false, timer = null, idleId = null;
+        const start = () => {
+          if (cancelled || ctx.destroyed) return;
+          ctx.indexer.ensure(posts).catch((e) => console.warn("[journal-stream] фоновый анализ", e));
+        };
+        const win = typeof window !== "undefined" ? window : null;
+        if (win && typeof win.requestIdleCallback === "function") idleId = win.requestIdleCallback(start, { timeout: 5000 });
+        else timer = setTimeout(start, 1500);
+        const previous = unsub;
+        ctx.onSearchViewDispose = () => {
+          cancelled = true;
+          if (timer !== null) clearTimeout(timer);
+          if (idleId !== null && win && typeof win.cancelIdleCallback === "function") win.cancelIdleCallback(idleId);
+          previous();
+        };
+      }
+
+      return () => {
+        disposed = true;
+        searchGeneration++;
+        clearPartialRender();
+        ctx.navList = null;
+        searchStatus.set({ running: false, completed: 0, total: 0 });
+        if (ctx.searchStatus === searchStatus) ctx.searchStatus = null;
+        clearTimeout(keepTimer);
+        if (ctx.onSearchViewDispose) { ctx.onSearchViewDispose(); ctx.onSearchViewDispose = null; }
+        else unsub();
+        if (current && current.sfDispose) current.sfDispose();
+        top.dispose();
+      };
     },
   };
 };
@@ -4505,7 +5582,9 @@ const insights = require("ui/overview/insights");
 module.exports = {
   id: "overview", title: "Обзор", icon: "grid",
   async render(ctx, el) {
-    const posts = ctx.repo.collect(), now = Date.now(), byDay = countByDay(posts);
+    const posts = await ctx.repo.collectAsync();
+    if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
+    const now = Date.now(), byDay = countByDay(posts);
     const links = posts.reduce((s, p) => s + p.links, 0);
     const ins = insights(ctx, posts);
     el.append(
@@ -4540,6 +5619,8 @@ const pad = (n) => String(n).padStart(2, "0");
 module.exports = {
   id: "stats", title: "Статистика", icon: "trend",
   async render(ctx, el) {
+    const raw = await ctx.repo.collectAsync();
+    if (!raw || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
     let period = (ctx.session.get() || {}).statsPeriod || "all", cyear = (ctx.session.get() || {}).statsYear || "all", dispose = () => {};
     const host = h("div", { class: "sf-stats" });
     const lead = h("p", { class: "sf-stats__lead" }), per = h("div", { class: "sf-stats__period" });
@@ -4548,7 +5629,7 @@ module.exports = {
 
     function draw() {
       dispose(); clear(host);
-      const now = Date.now(), raw = ctx.repo.collect(), all = raw.filter((p) => p.ts > 0), undated = raw.length - all.length, thisYear = new Date(now).getFullYear(), yearPosts = A.inPeriod(all, "year", now), posts = A.inPeriod(all, period, now), byDay = countByDay(posts);
+      const now = Date.now(), all = raw.filter((p) => p.ts > 0), undated = raw.length - all.length, thisYear = new Date(now).getFullYear(), yearPosts = A.inPeriod(all, "year", now), posts = A.inPeriod(all, period, now), byDay = countByDay(posts);
       const years = A.byYear(all);
       if (cyear !== "all" && !years.some((y) => String(y.year) === cyear)) cyear = "all";
       // «Когда вы пишете» и «дни недели»: общее (по выбранному периоду) или разрез по конкретному году
@@ -4608,7 +5689,8 @@ const livePreview = require("ui/studio/live-preview");
 module.exports = {
   id: "studio", title: "Фильтры · DQL", short: "Конструктор", icon: "code",
   async render(ctx, el) {
-    const posts = ctx.repo.collect();
+    const posts = await ctx.repo.collectAsync();
+    if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
     let draft = ctx.store.get().draft;
     if (!draft) { draft = ctx.actions.newDraft(); ctx.store.set({ draft }); }
 
@@ -4634,7 +5716,7 @@ module.exports = {
 }
   },
   css: {"00-tokens.css":"/* 00-tokens.css — дизайн-токены по dashboard.html (тональные слои без рамок). Тёмная и светлая темы.\n   Всё оформление берётся отсюда. Тема: config.theme / кнопка в навигации; auto — по теме Obsidian. */\n.sf-root, .sf-fab, .sf-modal {\n  /* светлая тема (вариация той же палитры) */\n  --sf-canvas: #fbf8fd;            /* surface */\n  --sf-surface: #f5f2f8;           /* surface-container-low — карточки */\n  --sf-surface-2: #efecf2;         /* surface-container — вложенные блоки */\n  --sf-surface-3: #e9e6ec;         /* surface-container-high — hover вложенных */\n  --sf-surface-4: #e3e1e6;         /* surface-container-highest — активные вкладки */\n  --sf-surface-hover: #efecf2;     /* hover карточки: на ступень темнее */\n  --sf-line: rgba(77, 67, 84, 0.16);\n  --sf-text: #1b1b1d;              /* on-surface */\n  --sf-text-2: #4d4354;            /* on-surface-variant */\n  --sf-text-3: #7e7387;            /* outline */\n  --sf-primary: #842bd2;           /* текст/иконки акцента */\n  --sf-primary-hover: #6900b3;\n  --sf-primary-soft: rgba(132, 43, 210, 0.08);\n  --sf-primary-line: rgba(132, 43, 210, 0.28);\n  --sf-primary-fill: #842bd2;      /* заливка главной кнопки */\n  --sf-primary-on: #ffffff;\n  --sf-accent-grad: linear-gradient(135deg, #8f45e0 0%, #6a1fb5 100%);               /* заливка активных кнопок */\n  --sf-accent-soft: linear-gradient(135deg, rgba(132, 43, 210, 0.16), rgba(132, 43, 210, 0.04)); /* неактивные кнопки */\n  --sf-secondary: #6001d1;\n  --sf-secondary-container: #eaddff;\n  --sf-on-secondary-container: #25005a;\n  --sf-secondary-soft: rgba(96, 1, 209, 0.07);\n  --sf-tint: var(--sf-primary-soft);   /* оттенок градиента карточки; у типов (аудио, видео…) переопределяется */\n  --sf-tertiary: #00658a;\n  --sf-tertiary-soft: rgba(0, 101, 138, 0.1);\n  --sf-danger: #ba1a1a;\n  --sf-danger-soft: rgba(186, 26, 26, 0.1);\n  --sf-glow: 0 6px 24px -4px rgba(132, 43, 210, 0.18);\n  --sf-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);\n  --sf-heat-0: #ebe7ef; --sf-heat-1: #e0d0f5; --sf-heat-2: #c29cf0; --sf-heat-3: #a468e6; --sf-heat-4: #842bd2;\n\n  --sf-r: 0.5rem;          /* lg: поля, кнопки */\n  --sf-r-sm: 0.25rem;      /* DEFAULT: чипы-правила */\n  --sf-r-lg: 0.75rem;      /* xl: вложенные блоки */\n  --sf-r-xl: 1rem;         /* 2xl: карточки */\n  --sf-r-pill: 9999px;\n  --sf-gutter: 1rem;\n  --sf-gutter-lg: 1.5rem;\n  --sf-pad: 1.25rem;\n  --sf-quote-size: calc(17px / 1.5); /* размер текста цитаты: прежние 17px, уменьшенные в 1.5 раза */\n\n  --sf-font-head: \"Geist\", \"Inter\", var(--font-interface), system-ui, sans-serif;\n  --sf-font-body: \"Inter\", var(--font-text), system-ui, sans-serif;\n  --sf-font-mono: \"JetBrains Mono\", var(--font-monospace), ui-monospace, SFMono-Regular, Menlo, monospace;\n}\n\n.sf-root[data-sf-theme=\"dark\"], .sf-fab[data-sf-theme=\"dark\"], .sf-modal[data-sf-theme=\"dark\"],\nbody.theme-dark .sf-root[data-sf-theme=\"auto\"], body.theme-dark .sf-fab[data-sf-theme=\"auto\"], body.theme-dark .sf-modal[data-sf-theme=\"auto\"] {\n  --sf-canvas: #131315;\n  --sf-surface: #1b1b1d;\n  --sf-surface-2: #1f1f21;\n  --sf-surface-3: #2a2a2c;\n  --sf-surface-4: #353437;\n  --sf-surface-hover: #1f1f21;\n  --sf-line: rgba(77, 67, 84, 0.5);\n  --sf-text: #e4e2e4;\n  --sf-text-2: #cfc2d6;\n  --sf-text-3: #988d9f;\n  --sf-primary: #ddb7ff;\n  --sf-primary-hover: #f0dbff;\n  --sf-primary-soft: rgba(221, 183, 255, 0.1);\n  --sf-primary-line: rgba(221, 183, 255, 0.28);\n  --sf-primary-fill: #ddb7ff;\n  --sf-primary-on: #490080;\n  --sf-accent-grad: linear-gradient(135deg, #f0dbff 0%, #ddb7ff 45%, #b76dff 100%);\n  --sf-accent-soft: linear-gradient(135deg, rgba(221, 183, 255, 0.2), rgba(221, 183, 255, 0.05));\n  --sf-secondary: #d2bbff;\n  --sf-secondary-container: #6001d1;\n  --sf-on-secondary-container: #c9aeff;\n  --sf-secondary-soft: rgba(210, 187, 255, 0.1);\n  --sf-tertiary: #7bd0ff;\n  --sf-tertiary-soft: rgba(123, 208, 255, 0.12);\n  --sf-danger: #ffb4ab;\n  --sf-danger-soft: rgba(255, 180, 171, 0.12);\n  --sf-glow: 0 6px 24px -4px rgba(0, 0, 0, 0.5);\n  --sf-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);\n  --sf-heat-0: #222225; --sf-heat-1: #3b2a5a; --sf-heat-2: #5b2f9a; --sf-heat-3: #8a45e6; --sf-heat-4: #ddb7ff;\n}\n","10-base.css":"/* 10-base.css — корень, типографика, кнопки, чипы, поля ввода, служебные состояния. */\n.sf-root { color: var(--sf-text); background: var(--sf-root-bg, transparent); font-family: var(--sf-font-body); font-size: 14px; line-height: 22px; border-radius: var(--sf-r-xl); padding: var(--sf-gutter) var(--sf-gutter-lg) var(--sf-gutter-lg); max-width: 1600px; margin: 0 auto; box-sizing: border-box; position: relative; overflow-x: clip; }\n.sf-root *, .sf-root *::before, .sf-root *::after { box-sizing: border-box; }\n:where(.sf-root) button { font: inherit; color: inherit; background: none; border: 0; box-shadow: none; cursor: pointer; padding: 0; height: auto; }\n:where(.sf-root) h1, :where(.sf-root) h2, :where(.sf-root) h3, :where(.sf-root) p { margin: 0; }\n.sf-root h1, .sf-root h2, .sf-root h3 { font-family: var(--sf-font-head); color: var(--sf-text); border: 0; }\n.sf-root h1 { font-size: 28px; line-height: 36px; font-weight: 600; letter-spacing: -0.02em; }\n.sf-root a { text-decoration: none; }\n.sf-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; }\n.sf-flip svg { transform: rotate(180deg); }\n.sf-muted { color: var(--sf-text-3); font-size: 12px; display: inline-flex; align-items: center; gap: 4px; }\n.sf-view { display: flex; flex-direction: column; gap: var(--sf-gutter-lg); min-height: 200px; }\n.sf-error { background: var(--sf-danger-soft); color: var(--sf-danger); padding: 1rem; border-radius: var(--sf-r); white-space: pre-wrap; font-family: var(--sf-font-mono); font-size: 12px; }\n\n/* Ширина страницы: frontmatter `cssclasses: sf-page` (до 1600px). Полная ширина — см. 15-fullwidth.css */\n.sf-page .markdown-preview-sizer, .sf-page .markdown-preview-sizer.markdown-preview-section { max-width: 1600px !important; width: 100% !important; }\n.sf-page .cm-contentContainer, .sf-page .cm-sizer { max-width: 1600px !important; }\n\n/* Кнопки */\n.sf-btn { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border-radius: var(--sf-r); background: var(--sf-surface-2); color: var(--sf-text); font-family: var(--sf-font-mono); font-weight: 500; font-size: 12px; letter-spacing: 0.02em; transition: background 0.15s, color 0.15s, box-shadow 0.15s; }\n.sf-btn:hover { background: var(--sf-surface-3); }\n.sf-btn--primary { background: var(--sf-accent-grad); color: var(--sf-primary-on); border-radius: var(--sf-r-pill); padding: 0 18px; font-family: var(--sf-font-head); font-size: 14px; box-shadow: var(--sf-glow); }\n.sf-btn--primary:hover { background: var(--sf-accent-grad); filter: brightness(1.08); }\n.sf-btn--ghost { background: transparent; color: var(--sf-text-2); }\n.sf-btn--ghost:hover { background: var(--sf-surface-3); color: var(--sf-text); }\n.sf-btn--danger { color: var(--sf-danger); background: var(--sf-danger-soft); }\n.sf-btn--danger:hover { background: var(--sf-danger-soft); filter: brightness(1.15); }\n.sf-btn--sm { height: 28px; padding: 0 10px; font-size: 11px; }\n.sf-iconbtn { display: inline-flex; align-items: center; justify-content: center; gap: 4px; width: 32px; height: 32px; border-radius: var(--sf-r); color: var(--sf-text-3); transition: background 0.15s, color 0.15s; }\n.sf-iconbtn:hover { color: var(--sf-text); background: var(--sf-surface-3); }\n.sf-iconbtn.is-active { color: var(--sf-primary); background: var(--sf-primary-soft); }\n.sf-link { color: var(--sf-primary); font-family: var(--sf-font-mono); font-size: 11px; }\n.sf-link:hover { text-decoration: underline; }\n\n/* Чипы */\n.sf-chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 9px; border-radius: var(--sf-r-pill); background: var(--sf-surface-2); color: var(--sf-text-2); font-family: var(--sf-font-mono); font-size: 11px; letter-spacing: 0.04em; white-space: nowrap; transition: all 0.15s; }\n.sf-chip.is-clickable { cursor: pointer; }\n.sf-chip.is-clickable:hover { background: var(--sf-surface-3); color: var(--sf-text); }\n.sf-chip.is-active { background: var(--sf-secondary-container); color: var(--sf-on-secondary-container); }\n.sf-chip--not.is-active { background: var(--sf-danger-soft); color: var(--sf-danger); }\n.sf-chip--rule { height: 22px; border-radius: var(--sf-r-sm); background: var(--sf-surface-2); color: var(--sf-secondary); font-size: 12px; letter-spacing: 0; }\n.sf-chip--rule.is-active { background: var(--sf-primary-soft); color: var(--sf-primary); }\n.sf-chip__count { opacity: 0.6; }\n.sf-chip__x { display: inline-flex; cursor: pointer; opacity: 0.7; } .sf-chip__x:hover { opacity: 1; }\n\n.sf-badge { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 8px; border-radius: var(--sf-r-pill); font-family: var(--sf-font-mono); font-size: 10.5px; letter-spacing: 0.04em; background: var(--sf-surface-3); color: var(--sf-text-2); }\n.sf-badge--source { background: var(--sf-tertiary-soft); color: var(--sf-tertiary); }\n.sf-badge--video, .sf-badge--canvas { background: var(--sf-secondary-container); color: var(--sf-on-secondary-container); }\n.sf-badge--audio { background: var(--sf-tertiary-soft); color: var(--sf-tertiary); }\n.sf-count-pill { display: inline-flex; align-items: center; height: 24px; padding: 0 10px; border-radius: var(--sf-r-pill); background: var(--sf-surface-3); color: var(--sf-primary); font-family: var(--sf-font-mono); font-size: 12px; font-weight: 500; }\n\n/* Поля ввода */\n.sf-field { display: flex; flex-direction: column; gap: 4px; min-width: 140px; }\n.sf-field--grow { flex: 1 1 220px; }\n.sf-field > label { font-family: var(--sf-font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sf-text-3); }\n.sf-field__chips { display: flex; flex-wrap: wrap; gap: 6px; }\n.sf-input, .sf-select { height: 34px; padding: 0 10px; border-radius: var(--sf-r); border: 0; background: var(--sf-surface-2); color: var(--sf-text); font: inherit; font-size: 13px; width: 100%; box-shadow: none; }\n.sf-input::placeholder { color: var(--sf-text-3); }\n.sf-input:focus, .sf-select:focus { outline: none; background: var(--sf-surface-3); box-shadow: 0 0 0 1px var(--sf-primary-line); }\n.sf-input--sm { height: 28px; font-family: var(--sf-font-mono); font-size: 12px; width: 150px; }\n.sf-input-wrap { display: flex; align-items: center; gap: 6px; color: var(--sf-text-3); background: var(--sf-surface); border-radius: var(--sf-r); padding-left: 10px; }\n.sf-input-wrap .sf-input { background: transparent; padding-left: 0; box-shadow: none; }\n.sf-input-wrap:focus-within { background: var(--sf-surface-2); }\n.sf-range-wrap { display: flex; align-items: center; gap: 10px; height: 34px; }\n.sf-range { flex: 1; accent-color: var(--sf-primary); }\n.sf-range__val { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-2); min-width: 44px; }\n\n.sf-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 3rem 1rem; color: var(--sf-text-3); text-align: center; }\n.sf-empty__title { font-family: var(--sf-font-head); font-size: 18px; color: var(--sf-text-2); }\n.sf-empty__hint { max-width: 560px; font-family: var(--sf-font-mono); font-size: 12px; }\n.sf-skeleton { display: flex; flex-direction: column; gap: 8px; } .sf-skeleton i { display: block; height: 10px; border-radius: 5px; background: linear-gradient(90deg, var(--sf-surface-2), var(--sf-surface-3), var(--sf-surface-2)); background-size: 200% 100%; animation: sf-shimmer 1.4s infinite; } .sf-skeleton i:nth-child(2) { width: 85%; } .sf-skeleton i:nth-child(3) { width: 60%; }\n@keyframes sf-shimmer { to { background-position: -200% 0; } }\n.sf-toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--sf-surface-4); color: var(--sf-text); padding: 8px 16px; border-radius: var(--sf-r); box-shadow: var(--sf-glow); z-index: 100; font-size: 13px; }\n\n/* Кнопка «Наверх»: fixed в <body> (см. ui/common/scroll-top.js), положение задаёт JS по прокручиваемой области */\n.sf-fab { position: fixed; right: 16px; bottom: 20px; z-index: 40; transition: opacity 0.2s, transform 0.2s; }\n.sf-fab.is-hidden { opacity: 0; transform: translateY(8px); pointer-events: none; }\n.sf-fab__btn { display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: 50%; background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); cursor: pointer; border: 0; padding: 0; transition: transform 0.15s, filter 0.15s; }\n.sf-fab__btn:hover { filter: brightness(1.08); transform: translateY(-2px); }\n\n/* Защита от горизонтальной прокрутки (планшет): flex/grid-потомки могут сжиматься, длинное содержимое не раздвигает блок */\n.sf-view, .sf-toolbar > *, .sf-toolbar__controls, .sf-panel, .sf-panel__head, .sf-panel__details, .sf-formula, .sf-tagbuilder, .sf-advanced, .sf-quickbar { min-width: 0; max-width: 100%; }\n.sf-root.is-forced-desktop { overflow-x: visible; }\n\n/* Длинные слова и теги не раздвигают блок: чипы сжимаются с многоточием, заголовки переносятся */\n.sf-chip { max-width: 100%; min-width: 0; }\n.sf-chip__text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.sf-chip__count, .sf-chip__x, .sf-chip .sf-icon { flex: none; }\n.sf-card__title, .sf-richlink__title, .sf-preset__titles h3 { overflow-wrap: anywhere; }\n.sf-richlink__title { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }\n/* flex-контейнеры с чипами должны уметь сжиматься (иначе длинный тег раздвигает карточку) */\n.sf-card__tags, .sf-card__footer, .sf-tagbuilder__tags, .sf-formula__body, .sf-preset__rules, .sf-msummary, .sf-sumchip { min-width: 0; max-width: 100%; }\n","12-host.css":"/* 12-host.css — размещение в Obsidian: вкладка плагина (ItemView), code-блок ```journal-stream```, окно истории версий. */\n.sf-view-host { padding: 0 !important; }\n.sf-view-host > .sf-root { min-height: 100%; }\n\n.sf-codeblock { margin: 0; }\n.sf-block-warn { margin: 0 0 8px; padding: 6px 10px; border-radius: 10px; font-size: 12px; color: var(--text-error); background: var(--background-secondary); }\n\n.sf-changelog .modal-content { max-height: 70vh; overflow-y: auto; }\n.sf-changelog h3 { margin-top: 1.2em; }\n","15-fullwidth.css":"/* 15-fullwidth.css — режим «на всю ширину».\n   Включается: config.fullWidth = true, параметром code-блока (fullWidth: true), кнопкой ⤢ в навигации\n   или вручную через frontmatter заметки `cssclasses: sf-page-full`.\n   Число колонок карточек задаётся в настройках: columns.min / columns.max / minCardWidth. */\n.sf-root.is-full { max-width: none; width: 100%; border-radius: 0; }\n\n/* Снимаем ограничение ширины строки у самой заметки (reading view и live preview) */\n.sf-page-full { --file-line-width: 100%; }\n.sf-page-full .markdown-preview-sizer,\n.sf-page-full .markdown-preview-sizer.markdown-preview-section { max-width: none !important; width: 100% !important; margin-inline: 0 !important; }\n.sf-page-full .cm-sizer { max-width: none !important; width: 100% !important; }\n.sf-page-full .cm-contentContainer,\n.sf-page-full .cm-content { max-width: none !important; width: 100% !important; margin-inline: 0 !important; }\n.sf-page-full.markdown-preview-view { padding-inline: var(--sf-gutter, 1rem); }\n","20-shell.css":"/* 20-shell.css — верхняя панель (как header в dashboard), шапка экрана, сегменты. */\n\n\n/* Навигация и верхние кнопки: скруглённые «пилюли» в цвет акцента с градиентом.\n   Неактивные — мягкий градиент, активная — полная заливка градиентом. Вкладки растянуты на всю ширину шапки. */\n.sf-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 4px 0 var(--sf-gutter); margin-bottom: var(--sf-gutter); }\n.sf-nav__tabs { display: flex; flex-wrap: wrap; flex: 1 1 380px; min-width: 0; gap: 8px; padding: 2px; }\n.sf-nav__tab { flex: 1 0 auto; min-width: 64px; padding: 9px 18px; border-radius: var(--sf-r-pill); text-align: center; background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); font-family: var(--sf-font-mono); font-size: 12px; font-weight: 500; white-space: nowrap; transition: box-shadow 0.15s, filter 0.15s, transform 0.15s; }\n.sf-nav__tab:hover { box-shadow: inset 0 0 0 1px var(--sf-primary-line); filter: brightness(1.1); }\n.sf-nav__tab.is-active { background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); font-weight: 700; }\n.sf-nav__tab .sf-nav__short { display: none; }\n.sf-root.is-compact .sf-nav__tab.has-short .sf-nav__full { display: none; }\n.sf-root.is-compact .sf-nav__tab.has-short .sf-nav__short { display: inline; }\n.sf-nav__right { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; margin-left: auto; min-width: 0; }\n.sf-nav__right .sf-iconbtn, .sf-toolbar__controls .sf-iconbtn { width: 34px; height: 34px; border-radius: 50%; background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); }\n.sf-nav__right .sf-iconbtn:hover, .sf-toolbar__controls .sf-iconbtn:hover { box-shadow: inset 0 0 0 1px var(--sf-primary-line); filter: brightness(1.1); }\n.sf-nav__right .sf-iconbtn.is-active { background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); }\n.sf-themebtn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; border-radius: 50%; background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); transition: box-shadow 0.15s, filter 0.15s; }\n.sf-themebtn:hover { box-shadow: inset 0 0 0 1px var(--sf-primary-line); filter: brightness(1.1); }\n.sf-toolbar__controls > .sf-dropdown > .sf-btn { border-radius: var(--sf-r-pill); background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); }\n\n.sf-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sf-gutter); flex-wrap: wrap; }\n.sf-toolbar__spacer { flex: 1; }\n.sf-toolbar__title { display: flex; flex-direction: column; gap: 4px; min-width: 0; }\n.sf-toolbar__h1 { display: flex; align-items: center; gap: var(--sf-gutter); }\n.sf-toolbar__controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.sf-crumbs { display: flex; align-items: center; gap: 8px; font-family: var(--sf-font-mono); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--sf-primary); }\n.sf-crumbs__dot { width: 6px; height: 6px; border-radius: 50%; background: var(--sf-primary); animation: sf-ping 2s infinite; }\n.sf-crumbs__sep { color: var(--sf-text-3); }\n.sf-crumbs__sync { display: inline-flex; align-items: center; gap: 4px; color: var(--sf-text-3); text-transform: none; letter-spacing: 0.02em; }\n@keyframes sf-ping { 50% { opacity: 0.35; } }\n\n.sf-segmented { display: inline-flex; gap: 6px; padding: 0; background: none; }\n.sf-segmented__btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border-radius: var(--sf-r-pill); background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); font-family: var(--sf-font-mono); font-size: 11px; transition: box-shadow 0.15s, filter 0.15s; }\n.sf-segmented__btn:hover { box-shadow: inset 0 0 0 1px var(--sf-primary-line); filter: brightness(1.1); }\n.sf-segmented__btn.is-active { background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); }\n\n/* Бейдж версии (ссылка на «Историю версий» в README) */\n.sf-version { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: var(--sf-r-pill); background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); font-family: var(--sf-font-mono); font-size: 11px; letter-spacing: 0.02em; transition: background 0.15s, color 0.15s; }\n.sf-version:hover { background: var(--sf-surface-3); color: var(--sf-primary); }\n.sf-footer { display: flex; align-items: center; justify-content: center; gap: 6px; padding-top: var(--sf-gutter); font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n\n/* Порядок по времени: «Новые ↓» / «Старые ↑» */\n.sf-sortbtn { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border-radius: var(--sf-r-pill); background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); font-family: var(--sf-font-mono); font-size: 12px; transition: box-shadow 0.15s, filter 0.15s; }\n.sf-sortbtn:hover { box-shadow: inset 0 0 0 1px var(--sf-primary-line); filter: brightness(1.1); }\n.sf-sortbtn.is-asc { background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); }\n\n/* ---------- Мобильная шапка ленты/бенто: «Фильтры» + сводка ---------- */\n.sf-mbar { display: flex; flex-direction: column; gap: 10px; }\n.sf-mbar__row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }\n.sf-mfilter { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px; border-radius: var(--sf-r-pill); background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); font-family: var(--sf-font-head); font-size: 15px; font-weight: 600; }\n.sf-mfilter .sf-panel__badge { background: var(--sf-primary-on); color: var(--sf-primary); }\n.sf-msummary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; cursor: pointer; }\n.sf-msummary__none { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-sumchip { max-width: 100%; padding: 3px 10px; border-radius: var(--sf-r-pill); background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); font-family: var(--sf-font-mono); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.sf-sumchip--more { color: var(--sf-text-2); }\n\n/* Кнопка «Настройки» в шапке на телефоне (вместо ряда переключателей) и строки настроек в окне */\n.sf-nav__gear, .sf-nav__plus { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; flex: none; border-radius: 50%; background: var(--sf-accent-soft), var(--sf-surface-2); color: var(--sf-primary); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); }\n.sf-setrow { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0 14px; border-radius: var(--sf-r-lg); background: var(--sf-surface); color: var(--sf-text); text-align: left; font-size: 14px; }\n.sf-setrow .sf-icon { color: var(--sf-primary); }\n.sf-setrow__label { flex: 1; min-width: 0; }\n.sf-setrow__state { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-setrow.is-on .sf-setrow__state { color: var(--sf-primary); font-weight: 700; }\n\n/* ---------- выравнивание по вертикали ----------\n   Поиск с диапазоном дат может занимать две строки — кнопки справа выравниваем по строке поля поиска (сверху), а не по центру блока. */\n.sf-toolbar { align-items: flex-start; }\n.sf-toolbar__controls { align-items: flex-start; flex: 1 1 auto; justify-content: flex-end; }\n.sf-toolbar__controls > :not(.sf-search) { margin-top: 1px; }\n.sf-toolbar__controls > .sf-search { flex: 1 1 360px; max-width: 560px; margin-right: auto; }\n.sf-nav { align-items: flex-start; }\n.sf-nav__right { padding-top: 4px; }\n.sf-root.is-compact .sf-toolbar__controls > :not(.sf-search) { margin-top: 0; }\n.sf-root.is-mobile .sf-toolbar__controls > :not(.sf-search) { margin-top: 0; }\n.sf-root.is-mobile .sf-nav__right { padding-top: 0; }\n\n/* ---------- кнопка «Новая заметка» ---------- */\n.sf-newnote { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 14px; border-radius: var(--sf-r-pill); background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); font-family: var(--sf-font-mono); font-size: 12px; font-weight: 700; white-space: nowrap; }\n.sf-newnote:hover { filter: brightness(1.08); }\n.sf-nav__plus { background: var(--sf-accent-grad); color: var(--sf-primary-on); box-shadow: var(--sf-glow); }\n\n/* ---------- контраст кнопок с градиентом ----------\n   Текст на заливке всегда берёт --sf-primary-on (тёмный на светлой заливке тёмной темы, белый на насыщенной заливке светлой);\n   правило жёсткое, чтобы стили темы Obsidian для button не делали подпись бледной. */\n.sf-root .sf-newnote, .sf-root .sf-newnote *, .sf-root .sf-nav__tab.is-active, .sf-root .sf-nav__plus, .sf-root .sf-btn--primary,\n.sf-root .sf-segmented__btn.is-active, .sf-root .sf-sortbtn.is-asc, .sf-root .sf-mfilter, .sf-root .sf-tagtab.is-active { color: var(--sf-primary-on) !important; opacity: 1; }\n","30-filters.css":"/* 30-filters.css — быстрые режимы (pills), панель фильтров, формула, теги и автодополнение. */\n.sf-quickbar { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; align-items: center; }\n.sf-quick { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: var(--sf-r-pill); background: var(--sf-surface); color: var(--sf-text-2); font-family: var(--sf-font-mono); font-size: 12px; font-weight: 500; white-space: nowrap; transition: background 0.15s, color 0.15s; }\n.sf-quick:hover { background: var(--sf-surface-2); color: var(--sf-text); }\n.sf-quick.is-active { background: var(--sf-secondary-container); color: var(--sf-on-secondary-container); }\n.sf-quick--today .sf-icon { color: var(--sf-tertiary); }\n.sf-quick__count { font-size: 11px; opacity: 0.75; }\n.sf-shuffle { margin-left: 4px; }\n\n.sf-panel { display: flex; flex-direction: column; gap: 12px; padding: var(--sf-pad); background: var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); }\n.sf-panel__head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }\n.sf-panel__head .sf-formula { flex: 1 1 320px; }\n.sf-panel__actions { display: flex; gap: 6px; }\n.sf-panel__details { display: flex; flex-direction: column; gap: 14px; }\n.sf-panel.is-collapsed .sf-panel__details { display: none; }\n\n.sf-formula { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: var(--sf-r-lg); background: var(--sf-surface-2); min-height: 40px; }\n.sf-formula__body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1; min-width: 0; }\n.sf-formula__empty { color: var(--sf-text-3); font-size: 12px; font-family: var(--sf-font-mono); }\n.sf-formula__paren { font-family: var(--sf-font-mono); color: var(--sf-text-3); }\n.sf-formula__op { font-family: var(--sf-font-mono); font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: var(--sf-surface-4); }\n.sf-formula__op--or { color: var(--sf-primary); } .sf-formula__op--and { color: var(--sf-tertiary); } .sf-formula__op--not { color: var(--sf-danger); }\n\n.sf-tagbuilder { display: flex; flex-direction: column; gap: 10px; }\n.sf-tagbuilder__head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\n.sf-tagbuilder__title { font-family: var(--sf-font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sf-text-3); }\n.sf-tagbuilder__modes { display: inline-flex; gap: 2px; padding: 3px; background: var(--sf-surface-2); border-radius: var(--sf-r); }\n.sf-modebtn { padding: 3px 10px; border-radius: var(--sf-r-sm); font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-2); }\n.sf-modebtn.is-active { background: var(--sf-surface-4); color: var(--sf-primary); }\n.sf-modebtn--all.is-active { color: var(--sf-tertiary); } .sf-modebtn--not.is-active { color: var(--sf-danger); }\n.sf-tagbuilder__tags { display: flex; flex-wrap: wrap; gap: 6px; }\n\n/* Ввод тега с автодополнением */\n.sf-tagadd { position: relative; display: inline-flex; align-items: center; gap: 2px; margin: 0; }\n.sf-tagadd__input { width: 190px; font-size: 16px; } /* 16px на мобильных: Safari не увеличивает страницу при фокусе */\n.sf-tagadd__btn { width: 30px; height: 30px; background: var(--sf-surface-2); }\n.sf-suggest { position: absolute; top: calc(100% + 6px); left: 0; z-index: 40; min-width: 240px; max-width: min(340px, 90vw); max-height: 280px; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; background: var(--sf-surface-3); border-radius: var(--sf-r-lg); box-shadow: var(--sf-glow); }\n.sf-suggest__item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 10px; min-height: 38px; border-radius: var(--sf-r); text-align: left; color: var(--sf-text); font-family: var(--sf-font-mono); font-size: 12px; }\n.sf-suggest__item:hover, .sf-suggest__item.is-active { background: var(--sf-surface-4); }\n.sf-suggest__item.is-used .sf-suggest__tag { color: var(--sf-primary); }\n.sf-suggest__count { color: var(--sf-text-3); }\n.sf-suggest__new { color: var(--sf-primary); justify-content: flex-start; }\n\n.sf-attrs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }\n.sf-attrs__label { font-family: var(--sf-font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sf-text-3); margin-right: 2px; }\n.sf-attrs__sep { width: 1px; height: 18px; background: var(--sf-line); margin: 0 6px; }\n.sf-advanced { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; padding-top: 12px; border-top: 1px solid var(--sf-line); }\n\n/* Наборы тегов: Топ · Случайные · За год · Этот день */\n.sf-tagtabs { display: flex; flex-wrap: wrap; gap: 6px; }\n.sf-tagtab { display: inline-flex; align-items: center; gap: 5px; padding: 4px 12px; border-radius: var(--sf-r-pill); background: var(--sf-surface-2); color: var(--sf-text-2); font-family: var(--sf-font-mono); font-size: 11px; transition: background 0.15s, color 0.15s; }\n.sf-tagtab:hover { color: var(--sf-text); background: var(--sf-surface-3); }\n.sf-tagtab.is-active { background: var(--sf-accent-grad); color: var(--sf-primary-on); }\n","35-menu.css":"/* 35-menu.css — поиск, выпадающее меню «Подборки», кнопка с подтверждением. */\n.sf-search { display: flex; align-items: center; gap: 8px; min-width: 220px; flex: 0 1 300px; }\n.sf-search .sf-input-wrap { flex: 1; }\n.sf-search__status { font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); white-space: nowrap; }\n.sf-search__clear { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin-right: 4px; border-radius: var(--sf-r-sm); color: var(--sf-text-3); }\n.sf-search__clear:hover { color: var(--sf-text); background: var(--sf-surface-3); }\n.sf-search input[type=\"search\"]::-webkit-search-cancel-button { display: none; }\n\n.sf-dropdown { position: relative; display: inline-flex; }\n.sf-menu { position: absolute; top: calc(100% + 6px); z-index: 50; width: 320px; max-width: calc(100vw - 32px); padding: 8px; background: var(--sf-surface-3); border-radius: var(--sf-r-lg); box-shadow: var(--sf-glow); display: flex; flex-direction: column; gap: 6px; }\n.sf-menu--right { right: 0; } .sf-menu--left { left: 0; }\n.sf-menu__title { font-family: var(--sf-font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sf-text-3); padding: 4px 8px; }\n.sf-menu__list { display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow-y: auto; }\n.sf-menu__row { display: flex; align-items: center; gap: 2px; border-radius: var(--sf-r); }\n.sf-menu__row.is-active { background: var(--sf-primary-soft); }\n.sf-menu__item { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; padding: 8px; border-radius: var(--sf-r); text-align: left; color: var(--sf-text); }\n.sf-menu__item:hover, .sf-menu__row:hover { background: var(--sf-surface-4); }\n.sf-menu__item .sf-icon { color: var(--sf-primary); }\n.sf-menu__name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.sf-menu__count { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-menu__empty { padding: 10px 8px; color: var(--sf-text-3); font-size: 12px; }\n.sf-menu__save { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-top: 1px solid var(--sf-line); }\n.sf-menu__hint { font-size: 12px; color: var(--sf-text-2); }\n.sf-menu__saverow { display: flex; gap: 6px; }\n.sf-menu__link { align-self: flex-start; padding: 4px 8px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-primary); }\n.sf-menu__link:hover { text-decoration: underline; }\n\n.sf-iconbtn.is-armed, .sf-btn.is-armed { width: auto; padding: 0 10px; background: var(--sf-danger-soft); color: var(--sf-danger); }\n.sf-confirm__text { font-family: var(--sf-font-mono); font-size: 11px; white-space: nowrap; }\n.sf-iconbtn.is-disabled, .sf-btn.is-disabled, .sf-btn:disabled { opacity: 0.45; cursor: not-allowed; }\n\n/* Диапазон дат рядом с поиском: три независимых параметра (текст · от · до) */\n.sf-search { flex-wrap: wrap; flex: 0 1 auto; }\n.sf-search .sf-input-wrap { flex: 1 1 240px; min-width: 200px; }\n.sf-daterange { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; }\n.sf-date { display: inline-flex; align-items: center; gap: 6px; padding-left: 10px; border-radius: var(--sf-r); background: var(--sf-surface); color: var(--sf-text-3); font-family: var(--sf-font-mono); font-size: 11px; }\n.sf-date:focus-within { background: var(--sf-surface-2); }\n.sf-date .sf-date__input { width: 132px; max-width: 100%; padding-left: 0; background: transparent; color: var(--sf-text); font-family: var(--sf-font-mono); font-size: 12px; }\n.sf-root[data-sf-theme=\"dark\"] .sf-date__input, body.theme-dark .sf-root[data-sf-theme=\"auto\"] .sf-date__input { color-scheme: dark; }\n.sf-search--panel { width: 100%; }\n","36-modal.css":"/* 36-modal.css — модальное окно «Фильтры» (мобильная версия). Живёт в <body>: position: fixed, токены из data-sf-theme. */\n.sf-modal { position: fixed; inset: 0; z-index: 60; display: flex; align-items: flex-end; justify-content: center; background: rgba(0, 0, 0, 0.55); }\n.sf-modal__sheet { display: flex; flex-direction: column; width: 100%; max-width: 620px; max-height: 94vh; max-height: 94dvh; background: var(--sf-canvas); color: var(--sf-text); border-radius: var(--sf-r-xl) var(--sf-r-xl) 0 0; box-shadow: var(--sf-glow); overflow: hidden; font-family: var(--sf-font-body); }\n.sf-modal__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 16px 10px; border-bottom: 1px solid var(--sf-line); }\n.sf-modal__title { margin: 0; font-family: var(--sf-font-head); font-size: 18px; font-weight: 600; color: var(--sf-text); }\n.sf-modal__close { width: 38px; height: 38px; }\n.sf-modal__root.sf-root { max-width: none; margin: 0; padding: 0; border-radius: 0; background: none; overflow-y: auto; overflow-x: clip; flex: 1; min-height: 0; overscroll-behavior: contain; }\n.sf-modal__body { display: flex; flex-direction: column; gap: 18px; padding: 14px 16px 20px; min-width: 0; }\n.sf-modal__footer { display: flex; align-items: center; gap: 8px; padding: 10px 16px calc(12px + env(safe-area-inset-bottom)); border-top: 1px solid var(--sf-line); background: var(--sf-canvas); }\n.sf-modal__show { flex: 1; justify-content: center; }\n.sf-modal__refresh { flex: none; background: var(--sf-surface-2); }\n.sf-msec { display: flex; flex-direction: column; gap: 8px; min-width: 0; }\n.sf-msec__title { margin: 0; font-family: var(--sf-font-mono); font-size: 10.5px; font-weight: 500; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sf-text-3); }\n.sf-msec__row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }\n/* внутри окна ничего не прокручивается вбок: режимы и теги переносятся */\n.sf-modal .sf-quickbar { flex-wrap: wrap; overflow: visible; margin: 0; padding: 0; }\n.sf-modal .sf-dropdown { position: relative; }\n.sf-modal .sf-dropdown > .sf-btn { width: auto; }\n.sf-modal .sf-menu { left: 0; right: 0; width: auto; max-width: none; }\n.sf-modal .sf-search { width: 100%; }\n.sf-modal .sf-formula { flex-wrap: wrap; }\n@media (min-width: 640px) { .sf-modal { align-items: center; } .sf-modal__sheet { border-radius: var(--sf-r-xl); max-height: 88vh; } }\n","37-popup.css":"/* 37-popup.css — плавающее окно просмотра заметки (режим «Открывать заметки в плавающем окне»).\n   Затемнение (overlay) на весь экран в <body>, окно по центру; перетаскивается за заголовок, размер меняется за правый нижний угол. */\n.sf-npop-overlay { position: fixed; inset: 0; z-index: 55; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(8, 6, 14, 0.62); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: sfNpopFade 0.14s ease-out; }\n@keyframes sfNpopFade { from { opacity: 0; } to { opacity: 1; } }\n.sf-npop.sf-root { position: relative; flex: none; width: min(720px, calc(100vw - 48px)); height: min(78vh, 800px); min-width: 300px; min-height: 220px; max-width: 94vw; max-height: 92vh;\n  display: flex; flex-direction: column; padding: 0; margin: 0; overflow: hidden; resize: both; border-radius: var(--sf-r-lg, 16px);\n  background: var(--sf-canvas); color: var(--sf-text); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45), inset 0 0 0 1px var(--sf-line); }\n.sf-npop__head { display: flex; align-items: center; gap: 6px; padding: 10px 12px; cursor: move; border-bottom: 1px solid var(--sf-line); background: var(--sf-surface); user-select: none; touch-action: none; }\n.sf-npop__title { flex: 1; min-width: 0; margin: 0; font-family: var(--sf-font-head); font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n.sf-npop__head .sf-iconbtn { flex: none; width: 32px; height: 32px; }\n.sf-npop__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 14px 0; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-npop__meta:empty { display: none; }\n.sf-npop__meta .sf-chip { max-width: 100%; }\n.sf-npop__body { flex: 1; min-height: 0; overflow: auto; padding: 8px 18px 24px; user-select: text; overflow-wrap: anywhere; }\n.sf-npop__body img, .sf-npop__body video { max-width: 100%; height: auto; border-radius: 10px; }\n.sf-npop__body .frontmatter, .sf-npop__body .metadata-container { display: none; }\n@media (max-width: 700px) {\n  .sf-npop-overlay { padding: 0; align-items: flex-end; }\n  .sf-npop.sf-root { width: 100vw; height: 88vh; max-width: none; max-height: none; border-radius: 16px 16px 0 0; resize: none; }\n  .sf-npop__head { cursor: default; }\n}\n.sf-npop__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--sf-line); background: var(--sf-surface); }\n.sf-npop__pos { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-npop__foot .sf-btn:disabled { opacity: 0.35; pointer-events: none; }\n.sf-npop__foot .sf-btn { gap: 4px; }\n@media (max-width: 600px) { .sf-npop__foot .sf-btn { flex: 1; justify-content: center; padding: 10px; } }\n","40-card.css":"/* 40-card.css — карточка поста (как карточки dashboard): surface-container-low, радиус 1rem, без рамки;\n   при наведении фон на ступень светлее; клик по карточке открывает заметку. */\n.sf-card { display: flex; flex-direction: column; gap: 12px; padding: var(--sf-pad); background: linear-gradient(155deg, var(--sf-tint) 0%, rgba(0, 0, 0, 0) 62%), var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); transition: background 0.18s, box-shadow 0.18s; min-width: 0; }\n.sf-card.is-clickable { cursor: pointer; }\n.sf-card:hover { background: linear-gradient(155deg, var(--sf-tint) 0%, var(--sf-tint) 10%, rgba(0, 0, 0, 0) 78%), var(--sf-surface-hover); box-shadow: var(--sf-glow); }\n.sf-card--audio { --sf-tint: var(--sf-tertiary-soft); }\n.sf-card--video, .sf-card--canvas { --sf-tint: var(--sf-secondary-soft); }\n.sf-card--quote { --sf-tint: var(--sf-primary-soft); }\n.sf-card:hover .sf-chip:not(.is-active) { background: var(--sf-surface-3); }\n.sf-card.is-pinned { box-shadow: inset 0 0 0 1px var(--sf-primary-line); }\n.sf-card__header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.sf-card__date { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); letter-spacing: 0.04em; }\n.sf-card__meta { display: flex; align-items: center; gap: 4px; }\n.sf-card__meta .sf-iconbtn { width: 26px; height: 26px; }\n.sf-card__title { font-family: var(--sf-font-head); font-size: 20px; line-height: 28px; font-weight: 500; letter-spacing: -0.015em; color: var(--sf-text); }\n.sf-card__title:hover { color: var(--sf-primary); }\n.sf-card__body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }\n.sf-card__text { font-size: 14px; line-height: 22px; color: var(--sf-text); overflow-wrap: anywhere; }\n.sf-card__text > :first-child { margin-top: 0; } .sf-card__text > :last-child { margin-bottom: 0; }\n.sf-card__text img { max-width: 100%; border-radius: var(--sf-r-sm); }\n.sf-card__text a.internal-link, .sf-richlink a.internal-link { color: var(--sf-primary); background: var(--sf-primary-soft); font-family: var(--sf-font-mono); font-size: 0.92em; border-radius: 4px; padding: 1px 5px; text-decoration: none; transition: filter 0.15s; }\n.sf-card__text a.internal-link:hover { filter: brightness(1.2); }\n.sf-card__text a.tag { color: var(--sf-secondary); background: var(--sf-surface-2); font-family: var(--sf-font-mono); font-size: 0.9em; border-radius: var(--sf-r-pill); padding: 1px 8px; cursor: pointer; }\n.sf-card__text a.external-link { color: var(--sf-tertiary); }\n.sf-card__text pre { background: var(--sf-surface-2); border-radius: var(--sf-r); font-size: 12.5px; }\n.sf-card__footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; }\n.sf-card__tags { display: flex; flex-wrap: wrap; gap: 5px; }\n.sf-card__tagmore { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); align-self: center; }\n.sf-card__stats { display: flex; align-items: center; gap: 10px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-card__backlinks { display: inline-flex; align-items: center; gap: 4px; color: var(--sf-tertiary); }\n.sf-card__stats .sf-iconbtn { width: 26px; height: 26px; }\n.sf-media-missing { padding: 10px 12px; border-radius: var(--sf-r); background: var(--sf-danger-soft); color: var(--sf-danger); font-size: 12px; font-family: var(--sf-font-mono); }\n","41-card-types.css":"/* 41-card-types.css — тела карточек по типам: цитата, аудио, видео, фото, canvas, задачи, ссылка, rich-link. */\n.sf-quote { position: relative; margin: 0; padding: 12px 14px 12px 16px; border-left: 2px solid var(--sf-primary-line); background: var(--sf-surface-2); border-radius: 0 var(--sf-r-lg) var(--sf-r-lg) 0; }\n.sf-quote__mark { position: absolute; top: 10px; right: 12px; color: var(--sf-primary); opacity: 0.3; }\n.sf-quote__text { font-family: var(--sf-font-body); font-size: var(--sf-quote-size); line-height: 1.5; font-weight: 400; font-style: italic; color: var(--sf-text-2); }\n.sf-quote__text > :first-child { margin-top: 0; } .sf-quote__text > :last-child { margin-bottom: 0; }\n.sf-quote__cite { display: block; margin-top: 8px; font-style: normal; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n\n.sf-audio { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: var(--sf-r-lg); background: var(--sf-surface-2); }\n.sf-audio__btn { width: 36px; height: 36px; border-radius: 50%; background: var(--sf-primary-fill); color: var(--sf-primary-on); display: inline-flex; align-items: center; justify-content: center; flex: none; transition: background 0.15s; }\n.sf-audio__btn:hover, .sf-audio__btn.is-playing { background: var(--sf-primary-hover); }\n.sf-audio__wave { display: flex; align-items: center; gap: 2px; height: 34px; flex: 1; cursor: pointer; min-width: 0; }\n.sf-audio__bar { flex: 1; min-width: 2px; border-radius: 2px; background: var(--sf-surface-4); transition: background 0.1s; }\n.sf-audio__bar.is-played { background: var(--sf-tertiary); }\n.sf-audio__time { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-tertiary); white-space: nowrap; }\n.sf-audio audio { display: none; }\n\n.sf-video { position: relative; border-radius: var(--sf-r-lg); overflow: hidden; background: #000; }\n.sf-video video { display: block; width: 100%; max-height: 340px; }\n.sf-video__badge { position: absolute; top: 8px; left: 8px; padding: 2px 8px; border-radius: var(--sf-r-pill); background: rgba(0, 0, 0, 0.6); color: #fff; font-family: var(--sf-font-mono); font-size: 10.5px; pointer-events: none; }\n\n/* Картинки: centerCrop. Рамка имеет фиксированные пропорции, картинка заполняет её (object-fit: cover по центру) и\n   НЕ реагирует на наведение — ни масштаба, ни сдвига, ни фильтров (раньше hover-эффект «двигал» картинку). */\n.sf-images { display: grid; gap: 4px; border-radius: var(--sf-r-lg); overflow: hidden; aspect-ratio: 16 / 10; background: var(--sf-surface-2); }\n.sf-images--1 { grid-template-columns: 1fr; grid-template-rows: 1fr; }\n.sf-images--2 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr; }\n.sf-images--3 { grid-template-columns: 2fr 1fr; grid-template-rows: 1fr 1fr; } .sf-images--3 .sf-images__cell:first-child { grid-row: span 2; }\n.sf-images--4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }\n.sf-images__cell { position: relative; display: block; min-width: 0; min-height: 0; overflow: hidden; background: var(--sf-surface-2); }\n.sf-images__cell img, .sf-card img { transform: none !important; transition: none !important; filter: none !important; }\n.sf-images__cell img { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; object-fit: cover; object-position: 50% 50%; display: block; }\n.sf-images__more { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.55); color: #fff; font-family: var(--sf-font-head); font-size: 22px; font-weight: 600; }\n\n.sf-canvas { display: flex; align-items: center; gap: 10px; padding: 12px; border-radius: var(--sf-r-lg); background: var(--sf-surface-2); color: var(--sf-text); transition: background 0.15s; }\n.sf-canvas:hover { background: var(--sf-surface-3); }\n.sf-canvas .sf-icon { color: var(--sf-primary); }\n.sf-canvas__name { font-family: var(--sf-font-mono); font-size: 12px; flex: 1; overflow: hidden; text-overflow: ellipsis; }\n.sf-canvas__open { display: inline-flex; align-items: center; gap: 4px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-primary); }\n\n.sf-progress { height: 4px; border-radius: 2px; background: var(--sf-surface-4); overflow: hidden; }\n.sf-progress__bar { height: 100%; background: var(--sf-primary); transition: width 0.3s; }\n.sf-tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }\n.sf-tasks__item { display: flex; align-items: flex-start; gap: 8px; font-size: 13.5px; }\n.sf-tasks__box { width: 16px; height: 16px; flex: none; margin-top: 3px; border: 1px solid var(--sf-text-3); border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; color: var(--sf-primary-on); }\n.sf-tasks__item.is-done .sf-tasks__box { background: var(--sf-primary-fill); border-color: var(--sf-primary-fill); }\n.sf-tasks__item.is-done > span:last-child { color: var(--sf-text-3); text-decoration: line-through; }\n.sf-tasks__more { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n\n.sf-extlink { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: var(--sf-r-lg); background: var(--sf-surface-2); color: var(--sf-text-2); transition: background 0.15s; }\n.sf-extlink:hover { background: var(--sf-surface-3); }\n.sf-extlink__main { display: flex; flex-direction: column; flex: 1; min-width: 0; }\n.sf-extlink__host { font-family: var(--sf-font-head); font-weight: 500; color: var(--sf-text); }\n.sf-extlink__url { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n\n/* Rich-link: строка «заметка» как во вложенных блоках dashboard (surface-container, hover — container-high) */\n.sf-richlink { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border-radius: var(--sf-r-lg); background: var(--sf-surface-2); color: var(--sf-text); transition: background 0.15s; }\n.sf-richlink:hover { background: var(--sf-surface-3); }\n.sf-richlink__icon { display: inline-flex; width: 28px; height: 28px; border-radius: var(--sf-r); background: var(--sf-primary-soft); color: var(--sf-primary); align-items: center; justify-content: center; flex: none; }\n.sf-richlink--audio .sf-richlink__icon, .sf-richlink--video .sf-richlink__icon { background: var(--sf-tertiary-soft); color: var(--sf-tertiary); }\n.sf-richlink__main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }\n.sf-richlink__title { font-family: var(--sf-font-head); font-weight: 500; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.sf-richlink:hover .sf-richlink__title { color: var(--sf-primary); }\n.sf-richlink__excerpt { font-size: 12px; line-height: 18px; color: var(--sf-text-2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }\n.sf-richlink__excerpt:empty { display: none; }\n.sf-richlink__meta { font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); }\n.sf-richlink__out { color: var(--sf-text-3); flex: none; }\n","45-skeleton.css":"/* 45-skeleton.css — шиммеры загрузки карточек (вместо пустого места, пока строится лента). */\n.sf-shim { display: block; height: 10px; border-radius: 5px; background: linear-gradient(90deg, var(--sf-surface-2), var(--sf-surface-4), var(--sf-surface-2)); background-size: 200% 100%; animation: sf-shimmer 1.4s infinite linear; }\n.sf-shim--pill { width: 56px; height: 20px; border-radius: var(--sf-r-pill); }\n.sf-shim--media { width: 100%; height: 120px; border-radius: var(--sf-r-lg); }\n.sf-skelgrid { display: grid; gap: var(--sf-gutter-lg); align-items: start; }\n.sf-root.is-mobile .sf-skelgrid { gap: 14px; }\n.sf-skelcard { display: flex; flex-direction: column; gap: 12px; padding: var(--sf-pad); border-radius: var(--sf-r-xl); background: linear-gradient(155deg, var(--sf-tint) 0%, rgba(0, 0, 0, 0) 62%), var(--sf-surface); box-shadow: var(--sf-shadow); }\n.sf-root.is-mobile .sf-skelcard { padding: 14px; border-radius: var(--sf-r-lg); }\n.sf-skelcard__row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n.sf-tilegrid .sf-skelgrid { position: relative; }\n@media (prefers-reduced-motion: reduce) { .sf-shim, .sf-skeleton i { animation: none; } }\n","50-feed.css":"/* 50-feed.css — раскладки ленты. Число колонок и позиции плиток считает JS (config.columns, minCardWidth). */\n.sf-feed-region { min-width: 0; }\n.sf-feed { display: flex; flex-direction: column; gap: var(--sf-gutter-lg); align-items: stretch; }\n.sf-loadmore { align-self: center; }\n\n/* Плитки (Masonry, Bento, Подборки): абсолютное позиционирование, порядок — слева направо, затем сверху вниз */\n.sf-tilegrid { position: relative; min-width: 0; width: 100%; }\n.sf-tilegrid__item { position: absolute; top: 0; left: 0; min-width: 0; width: 100%; }\n.sf-tilegrid.is-pending .sf-tilegrid__item { visibility: hidden; }\n.sf-tilegrid__item > .sf-card, .sf-tilegrid__item > .sf-preset { width: 100%; }\n.sf-tilegrid--bento .sf-card { padding: var(--sf-pad); }\n.sf-tilegrid--bento .sf-video video { max-height: 360px; }\n\n/* Timeline: вертикальная лента по дням; внутри дня по две карточки в ряд одинаковой высоты, не помещаются — по одной */\n.sf-feed--timeline { align-items: center; }\n.sf-timeline__group { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: var(--sf-gutter); width: 100%; max-width: 1060px; }\n.sf-timeline__label { position: sticky; top: 8px; align-self: start; display: flex; flex-direction: column; gap: 2px; padding-left: 18px; font-family: var(--sf-font-head); font-weight: 500; color: var(--sf-text); }\n.sf-timeline__dot { position: absolute; left: 0; top: 6px; width: 10px; height: 10px; border-radius: 50%; background: var(--sf-primary); box-shadow: 0 0 0 4px var(--sf-primary-soft); }\n.sf-timeline__key { font-family: var(--sf-font-mono); font-size: 10.5px; font-weight: 400; color: var(--sf-text-3); }\n.sf-timeline__items { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sf-gutter); align-items: stretch; border-left: 1px solid var(--sf-line); padding-left: var(--sf-gutter); margin-left: -4px; min-width: 0; }\n.sf-timeline__items > .sf-card { height: 100%; }\n","60-overview.css":"/* 60-overview.css — «Обзор» по макету: пульс месяца (график, стрик, связи, медиа), озарения, годовой срез. */\n.sf-hero { display: flex; flex-direction: column; gap: 6px; }\n.sf-hero p { color: var(--sf-text-2); }\n.sf-hero--row { flex-direction: row; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: 12px; }\n.sf-section { display: flex; flex-direction: column; gap: 16px; }\n.sf-section__title { font-size: 20px; line-height: 28px; font-weight: 500; letter-spacing: -0.015em; }\n.sf-section__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n.sf-section__lead { display: flex; align-items: center; gap: 12px; min-width: 0; flex-wrap: wrap; }\n.sf-section__dot { width: 12px; height: 12px; border-radius: 50%; background: var(--sf-primary); flex: none; }\n.sf-section__dot.is-secondary { background: var(--sf-secondary); } .sf-section__dot.is-tertiary { background: var(--sf-tertiary); }\n.sf-section__aside { display: inline-flex; align-items: center; gap: 8px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-section__aside .sf-icon { color: var(--sf-tertiary); }\n.sf-pill { padding: 2px 10px; border-radius: var(--sf-r-pill); background: var(--sf-surface-3); color: var(--sf-secondary); font-family: var(--sf-font-mono); font-size: 11px; }\n\n/* --- Пульс месяца: 4 карточки --- */\n.sf-pulse__grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sf-gutter); }\n.sf-pcard, .sf-card-block { background: linear-gradient(155deg, var(--sf-tint) 0%, rgba(0, 0, 0, 0) 62%), var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); transition: background 0.18s, box-shadow 0.18s; }\n.sf-pcard:hover, .sf-card-block:hover { background: linear-gradient(155deg, var(--sf-tint) 0%, var(--sf-tint) 10%, rgba(0, 0, 0, 0) 78%), var(--sf-surface-hover); }\n.sf-pcard { display: flex; flex-direction: column; gap: 6px; padding: var(--sf-pad); min-width: 0; }\n.sf-pcard__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }\n.sf-pcard__label { margin: 0; font-family: var(--sf-font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sf-text-3); }\n.sf-pcard__value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; font-family: var(--sf-font-head); font-size: 34px; line-height: 40px; font-weight: 600; letter-spacing: -0.03em; }\n.sf-pcard__unit { font-family: var(--sf-font-body); font-size: 13px; font-weight: 400; letter-spacing: 0; color: var(--sf-text-2); }\n.sf-pcard__unit.is-tertiary, .is-tertiary { color: var(--sf-tertiary); } .sf-pcard__unit.is-primary, .is-primary { color: var(--sf-primary); } .is-secondary { color: var(--sf-secondary); }\n.sf-pcard__trend { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: var(--sf-r-pill); background: var(--sf-surface-2); color: var(--sf-tertiary); font-family: var(--sf-font-mono); font-size: 11px; }\n.sf-pcard__trend.is-down { color: var(--sf-danger); }\n.sf-pcard__badge { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; border-radius: var(--sf-r-lg); background: var(--sf-secondary-container); color: var(--sf-on-secondary-container); }\n.sf-pcard__badge.is-plain { background: var(--sf-surface-2); color: var(--sf-tertiary); }\n.sf-pcard__body { display: flex; flex-direction: column; gap: 8px; margin-top: auto; padding-top: 10px; }\n.sf-pcard__axis { display: flex; justify-content: space-between; gap: 8px; font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); }\n.sf-pcard__axis span:nth-child(2):not(:last-child) { text-align: center; flex: 1; }\n.sf-pcard__note { margin: 0; font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); }\n\n.sf-spark { position: relative; height: 56px; color: var(--sf-primary); }\n.sf-spark svg { width: 100%; height: 100%; overflow: visible; display: block; }\n.sf-spark__dot { position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--sf-primary); box-shadow: 0 0 0 4px var(--sf-primary-soft); animation: sf-ping 2s infinite; }\n\n.sf-streak { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }\n.sf-streak__day { display: flex; align-items: center; justify-content: center; aspect-ratio: 1; border-radius: 50%; background: var(--sf-surface-3); color: var(--sf-text-3); font-family: var(--sf-font-mono); font-size: 10px; font-weight: 600; }\n.sf-streak__day.is-on { background: var(--sf-primary-fill); color: var(--sf-primary-on); }\n.sf-streak__day.is-today { box-shadow: 0 0 0 3px var(--sf-primary-soft); }\n.sf-streak__day.is-today.is-on { background: var(--sf-primary-hover); animation: sf-ping 2s infinite; }\n\n.sf-bar { height: 8px; border-radius: var(--sf-r-pill); background: var(--sf-surface-3); overflow: hidden; }\n.sf-bar__fill { height: 100%; border-radius: var(--sf-r-pill); background: var(--sf-tertiary); }\n.sf-segbar { display: flex; gap: 2px; height: 10px; padding: 2px; border-radius: var(--sf-r-pill); background: var(--sf-surface-3); overflow: hidden; }\n.sf-seg { height: 100%; border-radius: var(--sf-r-pill); min-width: 0; }\n.sf-seg.is-photo, .sf-legend__dot.is-photo { background: var(--sf-primary); }\n.sf-seg.is-video, .sf-legend__dot.is-video { background: var(--sf-tertiary); }\n.sf-seg.is-audio, .sf-legend__dot.is-audio { background: var(--sf-secondary-container); }\n.sf-seg.is-empty { background: transparent; }\n.sf-legend { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text); }\n.sf-legend__item { display: inline-flex; align-items: center; gap: 6px; }\n.sf-legend__dot { width: 8px; height: 8px; border-radius: 50%; }\n\n.sf-tagstrip { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; padding: 14px var(--sf-pad); background: var(--sf-surface); border-radius: var(--sf-r-xl); }\n.sf-tagstrip__label { display: inline-flex; align-items: center; gap: 8px; font-family: var(--sf-font-mono); font-size: 12px; color: var(--sf-text-3); }\n.sf-tagstrip__tags { display: flex; flex-wrap: wrap; gap: 8px; }\n\n/* --- Случайные озарения --- */\n.sf-insights { min-width: 0; }\n.sf-insights__tools { display: flex; align-items: center; gap: 8px; }\n.sf-insights__count .sf-segmented__btn { padding: 3px 11px; }\n\n/* --- Годовой срез: карта активности + типы --- */\n.sf-yearly { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: var(--sf-gutter-lg); align-items: stretch; }\n.sf-card-block { display: flex; flex-direction: column; gap: 14px; padding: var(--sf-pad); min-width: 0; }\n.sf-block__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }\n.sf-block__title { font-size: 18px; line-height: 26px; font-weight: 500; letter-spacing: -0.01em; }\n.sf-block__sub { margin: 2px 0 0; max-width: 560px; font-size: 12px; line-height: 18px; color: var(--sf-text-3); }\n.sf-block__stat { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-2); text-align: right; }\n.sf-block__stat strong { font-size: 18px; color: var(--sf-primary); }\n.sf-block__stat span { color: var(--sf-text-3); }\n\n/* Карта активности: одна сетка (подписи дней · недели), квадратные ячейки тянутся по ширине — прокрутка не нужна на любом экране */\n.sf-heat__wrap { max-width: calc(26px + var(--cols, 53) * 22px); }\n.sf-heat { --gap: 3px; display: grid; grid-template-columns: 22px repeat(var(--cols), minmax(0, 1fr)); grid-template-rows: 14px repeat(7, auto); gap: var(--gap); width: 100%; font-family: var(--sf-font-mono); font-size: 9.5px; color: var(--sf-text-3); }\n.sf-heat__daylabel { align-self: center; line-height: 1; }\n.sf-heat__month { white-space: nowrap; line-height: 14px; overflow: visible; }\n.sf-heat__cell { width: 100%; aspect-ratio: 1; min-width: 0; border-radius: 3px; background: var(--sf-heat-0); display: block; }\n.sf-heat__legend .sf-heat__cell { width: 12px; flex: none; }\n.sf-heat__cell.lv--1 { background: transparent; }\n.sf-heat__cell.lv-1 { background: var(--sf-heat-1); } .sf-heat__cell.lv-2 { background: var(--sf-heat-2); } .sf-heat__cell.lv-3 { background: var(--sf-heat-3); } .sf-heat__cell.lv-4 { background: var(--sf-heat-4); }\n.sf-heat__cell.is-click { cursor: pointer; } .sf-heat__cell.is-click:hover { outline: 2px solid var(--sf-primary-line); outline-offset: 1px; }\n.sf-heat__legend { display: flex; align-items: center; gap: 4px; margin-top: auto; font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); justify-content: flex-end; }\n.sf-heat__legend span:first-child { margin-right: 4px; } .sf-heat__legend span:last-child { margin-left: 4px; }\n\n.sf-dist { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }\n.sf-donut { position: relative; flex: none; }\n.sf-donut svg { display: block; }\n.sf-donut__track { stroke: var(--sf-surface-3); }\n.sf-donut__center { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); }\n.sf-donut__center span { display: flex; flex-direction: column; line-height: 1.2; } .sf-donut__center strong { font-family: var(--sf-font-head); font-size: 22px; color: var(--sf-text); }\n.sf-donut__seg--text, .sf-dist__dot.is-text { stroke: var(--sf-primary); background: var(--sf-primary); }\n.sf-donut__seg--image, .sf-dist__dot.is-image { stroke: var(--sf-secondary); background: var(--sf-secondary); }\n.sf-donut__seg--video, .sf-dist__dot.is-video { stroke: var(--sf-tertiary); background: var(--sf-tertiary); }\n.sf-donut__seg--audio, .sf-dist__dot.is-audio { stroke: var(--sf-on-secondary-container); background: var(--sf-on-secondary-container); }\n.sf-donut__seg--quote, .sf-dist__dot.is-quote { stroke: #f59e0b; background: #f59e0b; }\n.sf-donut__seg--tasks, .sf-dist__dot.is-tasks { stroke: #4ade80; background: #4ade80; }\n.sf-donut__seg--link, .sf-dist__dot.is-link { stroke: var(--sf-danger); background: var(--sf-danger); }\n.sf-donut__seg--canvas, .sf-dist__dot.is-canvas { stroke: var(--sf-text-3); background: var(--sf-text-3); }\n.sf-dist__list { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 140px; }\n.sf-dist__row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: var(--sf-r); text-align: left; font-size: 13px; transition: background 0.15s; }\n.sf-dist__row:hover { background: var(--sf-surface-2); }\n.sf-dist__dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }\n.sf-dist__name { flex: 1; } .sf-dist__count { font-family: var(--sf-font-mono); font-size: 12px; } .sf-dist__pct { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); min-width: 34px; text-align: right; }\n","65-stats.css":"/* 65-stats.css — экран «Статистика»: плитки-итоги, столбчатые диаграммы, рекорды, самые длинные записи. */\n.sf-stats { display: flex; flex-direction: column; gap: var(--sf-gutter); min-width: 0; }\n.sf-stats__lead { margin: 0; color: var(--sf-text-2); }\n.sf-stats__period { display: flex; }\n\n.sf-statiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sf-gutter); }\n.sf-statile { display: flex; flex-direction: column; gap: 4px; padding: var(--sf-pad); border-radius: var(--sf-r-xl); background: linear-gradient(155deg, var(--sf-tint) 0%, rgba(0, 0, 0, 0) 62%), var(--sf-surface); min-width: 0; }\n.sf-statile strong { font-family: var(--sf-font-head); font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -0.02em; color: var(--sf-primary); }\n.sf-statile.is-secondary strong { color: var(--sf-secondary, var(--sf-primary)); }\n.sf-statile.is-tertiary strong { color: var(--sf-tertiary, var(--sf-primary)); }\n.sf-statile span { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); text-transform: uppercase; letter-spacing: 0.04em; }\n\n.sf-statgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sf-gutter); }\n\n/* столбчатые диаграммы */\n.sf-bars { display: flex; flex-direction: column; gap: 6px; min-width: 0; }\n.sf-bars__plot { display: grid; grid-template-columns: repeat(var(--bars), minmax(0, 1fr)); align-items: end; gap: 3px; }\n.sf-bars__col { display: flex; align-items: flex-end; height: 100%; min-width: 0; }\n.sf-bars__bar { width: 100%; border-radius: 6px 6px 3px 3px; background: var(--sf-primary-soft); box-shadow: inset 0 0 0 1px var(--sf-primary-line); transition: filter 0.15s; }\n.sf-bars__col:hover .sf-bars__bar { filter: brightness(1.25); }\n.sf-bars__col.is-peak .sf-bars__bar { background: var(--sf-accent-grad); box-shadow: var(--sf-glow); }\n.sf-bars__col.is-zero .sf-bars__bar { opacity: 0.5; }\n.sf-bars__axis { display: grid; grid-template-columns: repeat(var(--bars), minmax(0, 1fr)); gap: 3px; font-family: var(--sf-font-mono); font-size: 10.5px; color: var(--sf-text-3); text-align: center; }\n.sf-bars__tick { min-width: 0; overflow: visible; white-space: nowrap; }\n.sf-bars__tick.is-hidden { visibility: hidden; }\n.sf-bars--years .sf-bars__tick { font-size: 10px; }\n\n/* рекорды */\n.sf-recs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--sf-gutter); }\n.sf-rec { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: var(--sf-pad); border-radius: var(--sf-r-xl); background: linear-gradient(155deg, var(--sf-tint) 0%, rgba(0, 0, 0, 0) 62%), var(--sf-surface); text-align: left; min-width: 0; color: var(--sf-text); }\n.sf-rec.is-clickable { cursor: pointer; }\n.sf-rec.is-clickable:hover { background: linear-gradient(155deg, var(--sf-tint) 0%, var(--sf-tint) 10%, rgba(0, 0, 0, 0) 78%), var(--sf-surface-hover); }\n.sf-rec__icon { display: inline-flex; width: 34px; height: 34px; align-items: center; justify-content: center; border-radius: 50%; background: var(--sf-primary-soft); color: var(--sf-primary); margin-bottom: 4px; }\n.sf-rec__label { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); text-transform: uppercase; letter-spacing: 0.04em; }\n.sf-rec__value { font-family: var(--sf-font-head); font-size: 20px; line-height: 26px; font-weight: 600; overflow-wrap: anywhere; }\n.sf-rec__sub { font-size: 12px; line-height: 17px; color: var(--sf-text-2); overflow-wrap: anywhere; }\n\n/* самые длинные записи */\n.sf-longest__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }\n.sf-longest__btn { display: flex; align-items: flex-start; gap: 12px; width: 100%; padding: 8px 10px; border-radius: var(--sf-r); text-align: left; color: var(--sf-text); background: none; }\n.sf-longest__btn:hover { background: var(--sf-surface-2); }\n.sf-longest__n { flex: none; width: 22px; font-family: var(--sf-font-mono); font-size: 12px; color: var(--sf-text-3); padding-top: 2px; }\n.sf-longest__main { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }\n.sf-longest__title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.sf-longest__meta { font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-longest__bar { display: block; height: 4px; border-radius: 2px; background: var(--sf-primary-soft); overflow: hidden; }\n.sf-longest__bar i { display: block; height: 100%; border-radius: 2px; background: var(--sf-accent-grad); }\n.sf-longest__row--skel i { display: block; height: 38px; border-radius: var(--sf-r); background: linear-gradient(90deg, var(--sf-surface-2), var(--sf-surface-3), var(--sf-surface-2)); background-size: 200% 100%; animation: sf-shimmer 1.4s infinite; }\n\n@media (max-width: 1100px) { .sf-recs { grid-template-columns: repeat(3, minmax(0, 1fr)); } }\n.sf-root.is-compact .sf-statiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.sf-root.is-compact .sf-statgrid { grid-template-columns: 1fr; }\n.sf-root.is-compact .sf-recs { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.sf-root.is-mobile .sf-statile strong { font-size: 24px; line-height: 30px; }\n.sf-root.is-mobile .sf-recs { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n.sf-root.is-mobile .sf-rec { padding: 14px; }\n.sf-root.is-mobile .sf-stats__period { width: 100%; }\n.sf-root.is-mobile .sf-stats__period .sf-segmented { width: 100%; }\n.sf-root.is-mobile .sf-stats__period .sf-segmented__btn { flex: 1; justify-content: center; padding: 8px 6px; }\n.sf-root.is-mobile .sf-stats__period .sf-segmented__btn span { display: inline; }\n.sf-root.is-mobile .sf-bars__plot, .sf-root.is-mobile .sf-bars__axis { gap: 2px; }\n.sf-root.is-mobile .sf-rec:last-child:nth-child(odd) { grid-column: 1 / -1; }\n.sf-longest__n.is-year { width: 38px; color: var(--sf-primary); }\n.sf-longest__tabs .sf-segmented__btn { padding: 4px 10px; }\n.sf-root.is-mobile .sf-longest__tabs { width: 100%; }\n.sf-root.is-mobile .sf-longest__tabs .sf-segmented { width: 100%; }\n.sf-root.is-mobile .sf-longest__tabs .sf-segmented__btn { flex: 1; justify-content: center; padding: 7px 4px; }\n.sf-root.is-mobile .sf-longest__tabs .sf-segmented__btn span { display: inline; }\n.sf-stats__years { display: flex; align-items: center; gap: 12px; min-width: 0; }\n.sf-stats__years-label { flex: none; font-family: var(--sf-font-mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--sf-text-3); }\n.sf-stats__years .sf-select { width: auto; min-width: 220px; max-width: 100%; }\n.sf-root.is-mobile .sf-stats__years { flex-direction: column; align-items: stretch; gap: 6px; }\n.sf-root.is-mobile .sf-stats__years .sf-select { width: 100%; min-width: 0; }\n.sf-bars--years .sf-bars__tick { overflow: visible; white-space: nowrap; }\n","70-collections.css":"/* 70-collections.css — карточки смарт-подборок (как блоки в dashboard). Раскладка — общий движок плиток (см. 50-feed.css). */\n.sf-preset { position: relative; display: flex; flex-direction: column; gap: 12px; padding: var(--sf-pad); background: linear-gradient(155deg, var(--sf-tint) 0%, rgba(0, 0, 0, 0) 62%), var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); overflow: hidden; transition: background 0.18s, box-shadow 0.18s; }\n.sf-preset.is-clickable { cursor: pointer; }\n.sf-preset:hover { background: linear-gradient(155deg, var(--sf-tint) 0%, var(--sf-tint) 10%, rgba(0, 0, 0, 0) 78%), var(--sf-surface-hover); box-shadow: var(--sf-glow); }\n.sf-preset__glow { position: absolute; top: -64px; right: -64px; width: 224px; height: 224px; border-radius: 50%; background: var(--sf-primary); opacity: 0.1; filter: blur(48px); pointer-events: none; }\n.sf-preset > * { position: relative; }\n.sf-preset > .sf-preset__glow { position: absolute; }\n.sf-preset__head { display: flex; align-items: flex-start; gap: 12px; }\n.sf-preset__icon { color: var(--sf-primary); display: inline-flex; padding-top: 3px; flex: none; }\n.sf-preset__titles { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }\n.sf-preset__titles h3 { font-size: 20px; line-height: 28px; font-weight: 500; letter-spacing: -0.015em; }\n.sf-preset__count { align-self: flex-start; padding: 1px 8px; border-radius: var(--sf-r-pill); background: var(--sf-surface-3); color: var(--sf-primary); font-family: var(--sf-font-mono); font-size: 11px; }\n.sf-preset--hero .sf-preset__count { background: var(--sf-secondary-container); color: var(--sf-on-secondary-container); }\n.sf-preset__tools { display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: var(--sf-r); background: var(--sf-surface-2); }\n.sf-preset__tools .sf-iconbtn { width: 26px; height: 26px; }\n.sf-preset__desc { font-size: 12px; line-height: 18px; color: var(--sf-text-2); }\n.sf-preset__rules { display: flex; flex-wrap: wrap; gap: 6px; }\n.sf-preset__preview { display: flex; flex-direction: column; gap: 8px; }\n.sf-preset__foot { display: flex; align-items: center; gap: 8px; padding-top: 2px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-3); }\n.sf-preset__open { display: inline-flex; align-items: center; gap: 4px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-primary); }\n.sf-preset:hover .sf-richlink { background: var(--sf-surface-2); }\n.sf-preset:hover .sf-richlink:hover { background: var(--sf-surface-3); }\n.sf-coll__tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }\n.sf-coll__sort .sf-select { width: auto; min-width: 230px; max-width: 100%; }\n.sf-root.is-mobile .sf-coll__tools { width: 100%; justify-content: stretch; }\n.sf-root.is-mobile .sf-coll__sort { flex: 1 1 100%; }\n.sf-root.is-mobile .sf-coll__sort .sf-select { width: 100%; min-width: 0; }\n.sf-root.is-mobile .sf-coll__tools .sf-btn--primary { flex: 1; justify-content: center; }\n.sf-coll__sort .sf-select { background: var(--sf-surface-2); box-shadow: inset 0 0 0 1px var(--sf-primary-soft); }\n","80-studio.css":"/* 80-studio.css — конструктор фильтров и генератор DQL. */\n.sf-studio { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, 1fr); gap: var(--sf-gutter-lg); align-items: start; }\n.sf-studio__main, .sf-studio__side { display: flex; flex-direction: column; gap: var(--sf-gutter); min-width: 0; }\n.sf-studio__side { position: sticky; top: 8px; }\n.sf-meta { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; padding: var(--sf-pad); background: var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); }\n.sf-iconpick { display: flex; flex-wrap: wrap; gap: 2px; }\n.sf-livepreview, .sf-dqlpanel { display: flex; flex-direction: column; gap: 10px; padding: var(--sf-pad); background: var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); }\n.sf-livepreview__head, .sf-dqlpanel__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--sf-font-mono); font-size: 11px; color: var(--sf-text-2); }\n.sf-livepreview__list { display: flex; flex-direction: column; gap: 8px; }\n.sf-dql { margin: 0; padding: 12px; border-radius: var(--sf-r-lg); background: var(--sf-surface-2); font-family: var(--sf-font-mono); font-size: 12.5px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }\n.sf-dql code { font-family: inherit; background: none; padding: 0; color: var(--sf-text); }\n.sf-dql__kw { color: var(--sf-primary); font-weight: 600; } .sf-dql__str { color: #4ade80; } .sf-dql__fn { color: var(--sf-tertiary); } .sf-dql__num { color: #fbbf24; }\n.sf-root:not([data-sf-theme=\"dark\"]) .sf-dql__str { color: #16803c; }\n.sf-dqlpanel__notes { margin: 0; padding-left: 18px; font-size: 12px; color: var(--sf-text-3); }\n.sf-actionbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px var(--sf-gutter); background: var(--sf-surface); border-radius: var(--sf-r-xl); box-shadow: var(--sf-shadow); position: sticky; top: 8px; z-index: 5; }\n.sf-panel__search { display: flex; }\n.sf-panel__search .sf-search { flex: 1; max-width: none; }\n.sf-search--panel .sf-input-wrap { background: var(--sf-surface-2); }\n.sf-studio__back { margin-bottom: 10px; }\n","85-responsive.css":"/* 85-responsive.css — адаптивность по ширине САМОГО блока (классы ставит app/shell.js, а не media-запросы окна):\n   .is-compact — < 900px (планшет / узкая панель);  .is-mobile — < config.singleColumnBelow (560px): один столбец, мобильный интерфейс.\n   Число колонок карточек считает JS (config.columns), на телефоне — всегда 1. */\n\n/* ---------- compact: < 900px ---------- */\n.sf-root.is-compact .sf-studio { grid-template-columns: 1fr; }\n.sf-root.is-compact .sf-studio__side { position: static; }\n.sf-root.is-compact .sf-pulse__grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.sf-root.is-compact .sf-yearly { grid-template-columns: 1fr; }\n.sf-root.is-compact .sf-toolbar__controls { width: 100%; }\n.sf-root.is-compact .sf-search { flex: 1 1 240px; }\n.sf-root.is-compact .sf-date .sf-date__input { width: 118px; }\n.sf-root.is-compact .sf-daterange { flex-wrap: wrap; }\n\n/* ---------- mobile: один столбец ---------- */\n.sf-root.is-mobile { padding: 12px 12px calc(16px + env(safe-area-inset-bottom)); border-radius: var(--sf-r-lg); font-size: 15px; -webkit-tap-highlight-color: transparent; }\n.sf-root.is-mobile button, .sf-root.is-mobile a, .sf-root.is-mobile input, .sf-root.is-mobile select { touch-action: manipulation; }\n.sf-root.is-mobile h1 { font-size: 22px; line-height: 28px; }\n.sf-root.is-mobile .sf-section__title { font-size: 18px; line-height: 24px; }\n.sf-root.is-mobile .sf-view { gap: var(--sf-gutter); }\n\n/* поля и кнопки: 16px в полях (iOS не увеличивает страницу при фокусе), крупные цели касания */\n.sf-root.is-mobile .sf-input, .sf-root.is-mobile .sf-select { font-size: 16px; height: 42px; }\n.sf-root.is-mobile .sf-input--sm { height: 40px; }\n.sf-root.is-mobile .sf-btn { height: 42px; }\n.sf-root.is-mobile .sf-btn--sm { height: 34px; }\n.sf-root.is-mobile .sf-iconbtn { width: 38px; height: 38px; }\n.sf-root.is-mobile .sf-chip { height: 30px; padding: 0 12px; }\n.sf-root.is-mobile .sf-chip--rule { height: 24px; padding: 0 8px; }\n\n/* навигация: вкладки — отдельной строкой на всю ширину, ниже справа — версия и переключатели */\n.sf-root.is-mobile .sf-nav { gap: 6px; padding-bottom: 8px; margin-bottom: 4px; }\n.sf-root.is-mobile .sf-nav__tabs { flex: 1 0 100%; }\n.sf-root.is-mobile .sf-nav__tabs { gap: 6px; padding: 0; }\n.sf-root.is-mobile .sf-nav__tab { flex: 1 1 auto; min-width: 0; padding: 9px 10px; min-height: 38px; font-size: 12px; }\n.sf-root.is-mobile .sf-nav__right .sf-iconbtn, .sf-root.is-mobile .sf-toolbar__controls .sf-iconbtn { width: 38px; height: 38px; }\n.sf-root.is-mobile .sf-themebtn { width: 38px; height: 38px; }\n.sf-root.is-mobile .sf-sortbtn { height: 42px; padding: 0 12px; }\n.sf-root.is-mobile .sf-sortbtn span { display: none; }\n.sf-root.is-mobile .sf-tagtab { padding: 7px 12px; }\n\n/* шапка экрана: заголовок, затем поиск на всю ширину, ниже — подборки · раскладка · обновить */\n.sf-root.is-mobile .sf-toolbar { gap: 10px; }\n.sf-root.is-mobile .sf-toolbar__title { width: 100%; }\n.sf-root.is-mobile .sf-crumbs__sync { display: none; }\n.sf-root.is-mobile .sf-toolbar__controls { position: relative; width: 100%; display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 8px; }\n.sf-root.is-mobile .sf-search { grid-column: 1 / -1; min-width: 0; flex: none; }\n.sf-root.is-mobile .sf-search .sf-input-wrap { flex: 1 1 100%; }\n.sf-root.is-mobile .sf-daterange { width: 100%; }\n.sf-root.is-mobile .sf-date { flex: 1; min-width: 0; }\n.sf-root.is-mobile .sf-date .sf-date__input { width: 100%; font-size: 16px; }\n.sf-root.is-mobile .sf-dropdown { position: static; }\n.sf-root.is-mobile .sf-dropdown > .sf-btn { width: 100%; justify-content: center; background: var(--sf-surface-2); }\n.sf-root.is-mobile .sf-segmented__btn { padding: 8px 10px; }\n.sf-root.is-mobile .sf-segmented__btn span { display: none; }  /* только иконки раскладок */\n.sf-root.is-mobile .sf-menu { left: 0; right: 0; width: auto; max-width: none; top: calc(100% + 6px); max-height: 75vh; overflow-y: auto; }\n.sf-root.is-mobile .sf-menu__item { min-height: 44px; }\n.sf-root.is-mobile .sf-menu__list { max-height: 45vh; }\n\n/* быстрые режимы: одна прокручиваемая строка */\n.sf-root.is-mobile .sf-quickbar { margin: 0 -12px; padding: 2px 12px; scroll-snap-type: x proximity; scrollbar-width: none; }\n.sf-root.is-mobile .sf-quickbar::-webkit-scrollbar { display: none; }\n.sf-root.is-mobile .sf-quick { flex: none; padding: 9px 14px; min-height: 38px; scroll-snap-align: start; }\n.sf-root.is-mobile .sf-quick__sub { display: none; }\n\n/* панель фильтров: по умолчанию свёрнута до кнопки «Фильтры (N)» */\n.sf-root.is-mobile .sf-panel { padding: 12px; border-radius: var(--sf-r-lg); gap: 10px; }\n.sf-root.is-mobile .sf-panel__head { flex-direction: column; align-items: stretch; }\n.sf-root.is-mobile .sf-panel__head .sf-formula { flex: none; flex-wrap: wrap; }\n.sf-root.is-mobile .sf-formula__label { display: none; }\n.sf-root.is-mobile .sf-panel__actions { width: 100%; }\n.sf-root.is-mobile .sf-panel__actions .sf-btn { flex: 1; justify-content: center; height: 42px; }\n.sf-panel__badge { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--sf-r-pill); background: var(--sf-secondary-container); color: var(--sf-on-secondary-container); font-size: 11px; }\n.sf-root.is-mobile .sf-tagbuilder__head { flex-direction: column; align-items: stretch; gap: 8px; }\n.sf-root.is-mobile .sf-tagbuilder__modes { align-self: flex-start; }\n.sf-root.is-mobile .sf-modebtn { padding: 7px 10px; }\n.sf-root.is-mobile .sf-tagadd { width: 100%; }\n.sf-root.is-mobile .sf-tagadd__input { flex: 1; width: auto; }\n.sf-root.is-mobile .sf-tagadd__btn { width: 42px; height: 42px; }\n.sf-root.is-mobile .sf-suggest { left: 0; right: 0; max-width: none; min-width: 0; }\n.sf-root.is-mobile .sf-suggest__item { min-height: 44px; }\n.sf-root.is-mobile .sf-advanced .sf-field { min-width: 100%; }\n.sf-root.is-mobile .sf-attrs__sep { display: none; }\n\n/* карточки и плитки: один столбец */\n.sf-root.is-mobile .sf-card { padding: 14px; gap: 10px; border-radius: var(--sf-r-lg); }\n.sf-root.is-mobile .sf-card:active { background: var(--sf-surface-hover); }\n.sf-root.is-mobile .sf-card__title { font-size: 18px; line-height: 26px; }\n.sf-root.is-mobile .sf-card__meta .sf-iconbtn, .sf-root.is-mobile .sf-card__stats .sf-iconbtn { width: 34px; height: 34px; }\n.sf-root.is-mobile .sf-card__footer { gap: 6px; }\n.sf-root.is-mobile .sf-audio__btn { width: 42px; height: 42px; }\n.sf-root.is-mobile .sf-video video { max-height: 260px; }\n.sf-root.is-mobile .sf-richlink { padding: 10px; }\n\n/* Timeline: дата — заголовком над карточками, без левой колонки */\n/* Timeline: два столбца на любой ширине от singleColumnBelow (560 px) — на планшете подпись дня уходит над столбцами, чтобы карточкам хватило места */\n.sf-root.is-compact .sf-timeline__group { grid-template-columns: minmax(0, 1fr); gap: 8px; }\n.sf-root.is-compact .sf-timeline__label { position: relative; top: auto; flex-direction: row; align-items: baseline; gap: 8px; padding-left: 16px; }\n.sf-root.is-compact .sf-timeline__dot { top: 7px; }\n.sf-root.is-compact .sf-timeline__items { border-left: 0; padding-left: 0; margin-left: 0; }\n.sf-root.is-mobile .sf-timeline__group { grid-template-columns: minmax(0, 1fr); gap: 8px; }\n.sf-root.is-mobile .sf-timeline__label { position: relative; top: auto; flex-direction: row; align-items: baseline; gap: 8px; padding-left: 16px; }\n.sf-root.is-mobile .sf-timeline__dot { top: 7px; }\n.sf-root.is-mobile .sf-timeline__items { grid-template-columns: minmax(0, 1fr); border-left: 0; padding-left: 0; margin-left: 0; }\n\n/* обзор */\n.sf-root.is-mobile .sf-pulse__grid { grid-template-columns: 1fr 1fr; gap: 10px; }\n.sf-root.is-mobile .sf-pulse__grid .sf-pcard:first-child { grid-column: 1 / -1; }\n.sf-root.is-mobile .sf-pcard { padding: 14px; }\n.sf-root.is-mobile .sf-pcard__value { font-size: 26px; line-height: 32px; }\n.sf-root.is-mobile .sf-tagstrip { flex-direction: column; align-items: flex-start; }\n.sf-root.is-mobile .sf-yearly { grid-template-columns: 1fr; }\n.sf-root.is-mobile .sf-card-block { padding: 14px; border-radius: var(--sf-r-lg); }\n.sf-root.is-mobile .sf-heat__cell { width: 10px; height: 10px; }\n.sf-root.is-mobile .sf-heat__months { grid-template-columns: repeat(53, 10px); }\n.sf-root.is-mobile .sf-dist { flex-direction: column; align-items: stretch; }\n.sf-root.is-mobile .sf-insights__tools { width: 100%; justify-content: space-between; }\n.sf-root.is-mobile .sf-section__row { flex-wrap: wrap; }\n\n/* подборки */\n.sf-root.is-mobile .sf-hero--row { flex-direction: column; align-items: stretch; }\n.sf-root.is-mobile .sf-hero--row .sf-btn { width: 100%; justify-content: center; height: 44px; }\n.sf-root.is-mobile .sf-preset { padding: 14px; border-radius: var(--sf-r-lg); }\n.sf-root.is-mobile .sf-preset__titles h3 { font-size: 18px; line-height: 24px; }\n.sf-root.is-mobile .sf-preset__tools .sf-iconbtn { width: 34px; height: 34px; }\n.sf-root.is-mobile .sf-preset__glow { width: 140px; height: 140px; top: -40px; right: -40px; }\n\n/* конструктор */\n.sf-root.is-mobile .sf-studio { gap: var(--sf-gutter); }\n.sf-root.is-mobile .sf-meta { padding: 12px; }\n.sf-root.is-mobile .sf-meta .sf-field { min-width: 100%; }\n.sf-root.is-mobile .sf-actionbar { position: static; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px; border-radius: var(--sf-r-lg); }\n.sf-root.is-mobile .sf-actionbar .sf-toolbar__spacer { display: none; }\n.sf-root.is-mobile .sf-actionbar .sf-btn { width: 100%; justify-content: center; height: 42px; }\n.sf-root.is-mobile .sf-actionbar .sf-btn--primary { grid-column: 1 / -1; order: -1; }\n.sf-root.is-mobile .sf-livepreview, .sf-root.is-mobile .sf-dqlpanel { padding: 12px; border-radius: var(--sf-r-lg); }\n.sf-root.is-mobile .sf-dql { font-size: 11.5px; }\n\n/* служебное */\n.sf-root.is-mobile .sf-toast { bottom: calc(76px + env(safe-area-inset-bottom)); width: calc(100% - 32px); text-align: center; }\n.sf-root.is-mobile .sf-footer { padding-top: 8px; }\n\n/* ---------- принудительный вид (кнопки 📱 / 🖥 в навигации) ---------- */\n/* Мобильный вид на широком экране: узкая «рамка» по центру, один столбец */\n.sf-root.is-forced-mobile { max-width: 430px; margin-inline: auto; box-shadow: 0 0 0 1px var(--sf-line), var(--sf-glow); }\n/* Десктопный вид на узком экране: блок не уже 760px (страницу можно прокрутить вбок), колонки по config.columns */\n.sf-root.is-forced-desktop { min-width: 760px; }\n\n.sf-fab__btn { touch-action: manipulation; }\n@media (max-width: 767px) { .sf-fab__btn { width: 48px; height: 48px; } }\n","90-custom.css":"/* 90-custom.css — ваши личные переопределения (файл подключается последним).\n   Пример: .sf-root { --sf-primary: #0ea5e9; }  .sf-card { border-radius: 14px; } */\n"},
-  readme: "# Journal Stream — плагин Obsidian\n\n**Версия 2.5.3** · [история версий](#история-версий) · исходник версии — `src/app/version.js` и `manifest.json`\n\n![Десктопная версия](img/desktop.png)\n\n![Мобильная версия](img/mobile.png)\n\n> Скриншоты сняты в headless-Chromium на тестовых данных (`tests/browser/layout_check.py --shots`); замените их своими из Obsidian, если хотите.\n\nЛента заметок в виде карточек «как в соцсети» по макетам *Obsidian Journal / Obsidian Stream*: поток (masonry / timeline), Bento-сетка,\nсмарт-подборки, конструктор фильтров с генератором DQL, обзор с пульсом месяца, поиск, мобильный интерфейс.\n**Плагин без зависимостей**: Dataview не нужен, сборщик не нужен — это обычные файлы, которые достаточно скопировать в папку плагинов.\n\n## Установка («скопировал — вставил»)\n\n1. Создайте папку `<vault>/.obsidian/plugins/journal-stream/` и положите в неё **два файла** из архива: `manifest.json` и `main.js`.\n   `main.js` — **собранный, самодостаточный**: все модули, стили и README встроены внутрь, папки `src/` и `css/` для работы не нужны (они в архиве — исходники для разработки).\n   Свои правки стилей: создайте рядом файл `css/90-custom.css` — он подключается последним.\n2. В Obsidian: **Settings → Community plugins** → отключите «Restricted mode», нажмите «Reload plugins» → включите **Journal Stream**.\n3. Откройте ленту: иконка в левой панели (ribbon), команда **«Journal Stream: Открыть ленту»** или код-блок в заметке (см. ниже).\n4. **Settings → Journal Stream** — укажите папки с заметками (по умолчанию `notes`; пусто — весь vault) и остальные параметры.\n\nСтруктура после установки:\n\n```\n.obsidian/plugins/journal-stream/\n├─ manifest.json\n├─ main.js            ← собранный файл: модули, стили и README внутри\n├─ css/90-custom.css  ← по желанию: ваши правки стилей\n└─ data.json          ← создаётся сам: настройки, подборки, избранное, предпочтения UI\n```\n\n> Плагин работает на мобильном Obsidian (`isDesktopOnly: false`). Обновление — замена файлов в папке плагина с сохранением `data.json` и перезагрузка плагина (или Obsidian). Если изменили `css/90-custom.css` — достаточно закрыть и снова открыть вкладку либо изменить любую настройку.\n\n## Как открыть ленту\n\n* **Вкладка**: ribbon-иконка, команда «Открыть ленту» или «Открыть раздел: Обзор / Лента / Бенто / Подборки / Конструктор». Вкладка запоминает раздел, фильтры и прокрутку: открыли заметку, нажали «назад» — вернулись на то же место.\n* **Блок в заметке** — встраивание ленты (например, на дашборд). Команда «Вставить блок journal-stream в заметку» добавляет заготовку.\n\n````markdown\n```journal-stream\nview: stream\ntags: мысли, daily\nexclude: архив\nperiod: 30d\nnav: false\n```\n````\n\nПараметры блока (одна строка — один параметр `ключ: значение`; все необязательны):\n\n| Параметр | Значения | Что делает |\n|---|---|---|\n| `view` | `overview` `stream` `bento` `collections` `stats` `studio` (или по-русски: Обзор, Лента, Бенто, Подборки, Статистика, Конструктор) | стартовый раздел (по умолчанию — из настроек) |\n| `layout` | `masonry` \\| `timeline` | раскладка ленты |\n| `theme` | `auto` \\| `dark` \\| `light` | тема блока |\n| `nav` | `true` \\| `false` | верхняя навигация (false — «чистый» экран без вкладок) |\n| `fullWidth` | `true` \\| `false` | на всю ширину заметки |\n| `openInNewTab` | `true` \\| `false` | открывать заметку по клику на карточку в новой вкладке |\n| `popupView` | `true` \\| `false` | открывать заметку в плавающем окне просмотра |\n| `viewMode` | `auto` \\| `mobile` \\| `desktop` | принудительный вид |\n| `tags` | список через запятую | заметки с любым из тегов (ANY) |\n| `alltags` | список | заметки со всеми тегами (ALL) |\n| `exclude` | список | исключить теги (NOT) |\n| `period` | `7d` `14d` `30d` `90d` `year` `all`… | период |\n| `search` | текст | стартовый поиск |\n| `sort` | `date-desc` `date-asc` `mtime-desc` `backlinks-desc` `length-desc` `alpha-asc` | сортировка |\n| `from` / `to` | `2026-01-01` | диапазон дат |\n| `day` | `2026-10-01` | конкретный день |\n| `id` | любая строка | ключ сохранения состояния: у нескольких блоков в одной заметке задавайте разные |\n\nНеизвестный параметр или непонятная строка не ломают блок — над лентой показывается предупреждение. Можно держать несколько блоков на странице.\nСтраница с блоком по умолчанию растягивается на всю ширину (кнопка ⤢ в навигации переключает); когда вы открываете заметку кликом по карточке, полная ширина с этой страницы снимается.\n\n## Настройки\n\n**Settings → Journal Stream** (применяются сразу к открытым вкладкам; блоки в заметках — при следующей отрисовке). Все значения хранятся в `data.json`; полный список ключей — в таблице ниже.\n\n| Группа | Что настраивается |\n|---|---|\n| Новая заметка | куда складывать (корень / папка / правило с датой), имя файла, открывать ли после создания |\n| Источники | папки с заметками (по одной в строке; пусто — весь vault), исключённые папки и теги, поля даты, откуда брать время, теги избранного и цитат |\n| Вид | раздел по умолчанию, тема, «на всю ширину», открытие заметок в новой вкладке, колонки min/max, минимальная ширина карточки, порог мобильного вида, размер «страницы» (десктоп / телефон), бейдж источника |\n| Поиск и диагностика | фоновая индексация текстов, подробный лог (`debug`) |\n| Данные | «Сбросить всё» (с подтверждением) |\n\n## Экраны\n\n| view | Что это | Из макетов |\n|---|---|---|\n| `overview` | **Пульс месяца** — 4 карточки: график накопления заметок (с динамикой к прошлому месяцу), стрик с кружками последних 7 дней, связи с плотностью графа, медиа (фото / видео / аудио) + полоса трендовых тегов; **случайные озарения** (3 / 6 / 9 / 12 карточек, выбор запоминается; 🎲 перемешивает); **годовой срез** — карта активности с подписями месяцев и дней недели, легендой и сводкой (клик по дню → лента) и кольцевая диаграмма типов заметок (клик по типу → лента) | Overview & Pulse |\n| `stream` | Лента карточек: **строка поиска** (результаты сразу при вводе), меню **«Подборки»**, быстрые режимы (Все / В этот день / Рандомные 🎲 / Избранное), формула фильтра, конструктор тегов ANY/ALL/NOT, атрибуты, раскладки Masonry и Timeline | Flow Stream |\n| `bento` | Те же данные в сетке-мозаике: у каждой плитки своя высота, видео и canvas шире (2 колонки), цитаты и аудио с цветным фоном. **Порядок — слева направо, затем сверху вниз** | Bento Grid |\n| `collections` | Галерея смарт-подборок: правила, счётчик, мини-превью заметок **с двумя строками текста**; **вся карточка кликабельна и открывает подборку в Бенто** (кнопка «Лента» — в ленте); ✎ редактировать, 🗑 удалить (с подтверждением), 🎲 для случайных | Smart Collections |\n| `studio` | Конструктор: название/иконка/режим, теги, атрибуты, период, порог бэклинков, сортировка, источники, поиск; справа — живой отклик (число и время) и готовый **DQL** с копированием. Панель действий вверху: **Сохранить**, **Сохранить как новую**, **Удалить**, Сбросить, Открыть в Бенто | Query Studio / Tag Builder |\n\n## Состояние, прокрутка и сброс\n\n* **Вернулись на страницу** (ушли открыть заметку и нажали «назад»): раздел, фильтры, быстрый режим, раскладка, «Показать ещё», текст поиска и **положение прокрутки** восстанавливаются. Позиция фиксируется в момент клика по карточке, а события прокрутки, которые Obsidian генерирует при смене заметки, игнорируются; восстановление повторяется, пока карточки дорисовываются. Состояние живёт в памяти окна Obsidian и **не пишется на диск** — после перезапуска Obsidian лента стартует с чистого листа.\n* **Вход в раздел через навигацию** (Обзор → Лента → Бенто → Подборки → Фильтры) всегда начинается с дефолта: без фильтров, режим «Все», первая страница, **новый пустой конструктор**.\n* Переходы «с переносом» не сбрасывают ничего: «Открыть подборку», клик по тегу на обзоре, клик по дню на карте активности, клик по типу в диаграмме, «Редактировать» подборку.\n* На диск (в `data.json`, раздел `ui`) сохраняются только предпочтения: раскладка ленты и «на всю ширину».\n\n## Поиск\n\nПоиск **по названию или тексту** есть везде, где есть фильтры: в шапке «Ленты» и «Бенто» и отдельной строкой в панели «Фильтры». Результаты обновляются сразу при вводе (задержка 0,1 с); несколько слов — условие «И»; регистр и «ё/е» не важны.\n\nПочему раньше находились не все записи: пока тексты заметок не прочитаны, поиск видит только заголовки и теги. Теперь индексация текстов стартует **сама** вскоре после открытия ленты (`autoIndex`), одна нечитаемая заметка её не прерывает, ищется весь текст заметки (а не превью), а рядом с полем виден прогресс «индексация N/M»; по завершении результаты пересчитываются автоматически. Если в результатах меньше записей, чем ожидалось, проверьте формулу над лентой (активные условия) и кнопку «Показать ещё» (за раз показывается `pageSize` карточек). Esc или ✕ очищают поле.\n\n**Фильтр дат.** Рядом со строкой поиска два поля даты — «от» и «до». Текст, «от» и «до» — **три независимых параметра**: можно задать любой из них, любые два или все три; при изменении любого фильтр применяется сразу, границы включительны. Условия видны в формуле над лентой (каждое снимается крестиком) и попадают в DQL и в сохраняемые подборки. Дата заметки — та же, что в карточке (поле даты → имя файла → дата создания). Для больших vault индексация читает все заметки один раз за сеанс (⟳ сбрасывает индекс).\n\n## Подборки: меню, сохранение, удаление\n\n* **Меню «Подборки ▾»** в панели ленты/бенто: список сохранённых подборок со счётчиками — клик применяет подборку, не покидая экран. Внизу — поле «Название» и кнопка **Сохранить**: текущий фильтр и режим сохраняются как подборка.\n* **Удаление**: 🗑 в меню, на карточке подборки или кнопка «Удалить» в конструкторе. Первый клик превращает кнопку в «Удалить?», второй — подтверждает (через 2,5 с подтверждение снимается).\n* В **конструкторе** «Сохранить подборку» требует название; для открытой существующей подборки доступны «Сохранить изменения» и «Сохранить как новую».\n* Подборки лежат в `data.json` (`presets`) и правятся руками.\n\n## Раскладки\n\n| | Что делает |\n|---|---|\n| **Masonry** (экран «Лента») | карточки разной высоты; каждая занимает самое короткое место (при равенстве — левее), поэтому порядок читается слева направо и сверху вниз, а высота «строки» ни к чему не привязана. Число колонок — `columns.min…max` по ширине блока |\n| **Timeline** (экран «Лента») | лента по дням с вертикальной линией; внутри дня **по две карточки в ряд одинаковой высоты**, если ширины мало — по одной. Режим Flow удалён как дубликат Timeline (старое значение `flow` читается как `timeline`) |\n| **Bento** (экран «Бенто», а также «Подборки») | тот же движок плиток, но видео/canvas (и первая подборка-«герой») занимают две колонки. Число колонок — те же `columns` |\n\nРазмер текста цитат — `--sf-quote-size` (по умолчанию `calc(17px / 1.5)`), меняется в `css/90-custom.css`.\n\n## Типы карточек\n\nТип определяется автоматически (приоритет сверху вниз), либо явно через frontmatter `type: audio|video|image|quote|tasks|link|canvas|text`.\n\n| Тип | Условие | Тело карточки |\n|---|---|---|\n| video | в заметке встроено видео (`![[x.mp4]]`) | плеер + текст |\n| audio | встроено аудио (`![[x.m4a]]`) | плеер с «волной» и прогрессом + текст |\n| canvas | встроен `.canvas` | плитка «Открыть в Canvas» + текст |\n| image | встроены изображения | сетка до 4 фото в рамке 16:10, centerCrop (обрезка по центру), «+N»; при наведении не меняется |\n| quote | тег из `quoteTags` (`#цитата`…) или цитаты занимают > 40% текста | крупная цитата (`> [!quote] Автор`) + остальной текст |\n| tasks | ≥ 2 задач `- [ ]` | прогресс-бар + первые 6 задач |\n| link | внешний URL и < 45 слов | превью ссылки (домен/адрес) |\n| text | всё остальное | markdown-превью (обрезается «…»; открыть заметку целиком — клик по карточке) |\n\nВики-ссылки `[[…]]` внутри текста стилизуются как в `DESIGN.md` (моно-шрифт, фиолетовая плашка). В подборках и живом отклике заметки показываются как **rich-link** с иконкой типа, датой и числом связей.\n\n**Дата и время** в карточке показываются в формате самих заметок: «1 октября 2024, 16:12». Дата берётся из первого найденного поля `dateFields` (frontmatter), иначе из имени файла (`YYYY-MM-DD`), иначе из даты создания файла. Распознаются форматы `2024-10-01 16:12`, `2024-10-01T16:12`, `01.10.2024 16:12` и русские `1 октября 2024, 16:12` / `1 окт 2024 г. в 16:12`. Если в поле даты нет времени, оно берётся из отдельного поля `time` / `время`; можно также включить `timeFallback: \"ctime\"` (или `\"mtime\"`) — тогда время подставляется из даты создания (изменения) файла. Без времени показывается только дата.\n\n## Клики по карточке\n\nРежим «плавающее окно просмотра» (кнопка-глаз в шапке / настройка `popupView`) открывает заметку в окне чтения поверх ленты — см. v2.2.0; Ctrl/Cmd+клик всегда открывает в редакторе.\n\n* **Клик по карточке** (по свободному месту) открывает заметку; по тегу, ссылке, кнопке, плееру — срабатывает сам элемент. Вкладку выбирает настройка «открывать в новой вкладке» (кнопка в навигации, `openInNewTab`); Ctrl/Cmd+клик или средняя кнопка — всегда новая вкладка.\n* **Клик по тегу** (чип в футере карточки или `#тег` в тексте) применяет тег **на этой странице** как фильтр — глобальный поиск Obsidian не открывается. В «Обзоре» и «Подборках» клик по тегу переносит в ленту с этим фильтром.\n* `[[Вики-ссылки]]` внутри текста открываются по тем же правилам, что и заголовок.\n\n## Мобильная версия\n\nИнтерфейс подстраивается под ширину самого блока: **< 560px** — один столбец и мобильный интерфейс (`is-mobile`), **< 900px** — компактный (`is-compact`). На телефоне экран максимально освобождён — в «Ленте» и «Бенто» остаются только три вещи:\n\n1. **Разделы** — кнопки идут потоком и переносятся на новую строку, если не хватает места (никакой прокрутки); рядом круглая кнопка **⚙ «Настройки»**.\n2. **Кнопка «Фильтры (N)»** — открывает **модальное окно** со всеми фильтрами: условия «Применено», поиск и даты (от/до), режим (Все / В этот день / Рандомные / Избранное), подборки, теги (Топ / Случайные / За год / Этот день), атрибуты, условия (период, связи, сортировка, источники), порядок и вид (Новые/Старые, Masonry/Timeline). Фильтры применяются сразу; нижняя панель: «Сбросить», «Перечитать хранилище» и «Показать N заметок» (закрывает окно). Esc, ✕ или тап по затемнению тоже закрывают его.\n3. **Краткая сводка** применённых условий (подборка, режим, теги, атрибуты, поиск, даты, период…) и число заметок; тап по сводке открывает то же окно. Нет условий — «Без фильтров · сначала новые».\n\n**«Настройки»** (⚙) — окно с переключателями, которые на телефоне не занимают место в шапке: вид (авто / мобильный / десктопный), тема (как в Obsidian / светлая / тёмная), открывать заметки в новой вкладке, страница на всю ширину, версия со ссылкой на историю.\n\nОстальное на телефоне: карта активности на обзоре — за последние 26 недель и помещается в ширину; блок кода DQL переносится по строкам; длинные теги и названия сжимаются с многоточием; карточек за раз — `pageSizeMobile`; крупные цели касания; поля 16px (iOS не увеличивает страницу). **Горизонтальной прокрутки нет** — ни у страницы, ни внутри виджета (проверяется в реальном браузере, см. «Тесты»). «Конструктор» (`studio`) на телефоне сохраняет обычную панель фильтров. Оформление — `css/85-responsive.css`, `css/36-modal.css`.\n\n## Теги, сортировка и атрибуты\n\n* **Наборы тегов** (вкладки над чипами в панели фильтров): **Топ** — самые частые; **Случайные** — случайная выборка, повторный клик перемешивает; **За год** — самые частые за последние 12 месяцев; **Этот день** — теги заметок, написанных в этот день в прошлые годы. Поле ввода с автодополнением ищет по всем тегам вне зависимости от набора.\n* **Сортировка по времени**: кнопка «Новые ↓» / «Старые ↑» в шапке ленты и бенто; по умолчанию — сначала новые. Другие варианты сортировки (связи, длина, алфавит) — в «Условиях» панели и в конструкторе.\n* **Атрибуты** (С медиа, Фото, Видео, Аудио, Цитаты, Задачи, Со ссылками) — единственный способ фильтровать по виду контента; прежний ряд «Тип» убран как дублирующий.\n\n## Мобильный и десктопный вид вручную\n\nВ правой части навигации две кнопки: 📱 «мобильный вид» и 🖥 «десктопный вид». **Мобильный** показывает интерфейс как на телефоне даже на компьютере (узкая рамка по центру, один столбец, фильтры свёрнуты) — удобно проверять и настраивать. **Десктопный** показывает колонки (`columns.min…max`) и широкую шапку даже на узком экране телефона (блок не уже 760px, страницу можно прокрутить вбок). Повторный клик по включённой кнопке возвращает автоопределение по ширине. Выбор запоминается в `data.json` (`ui.viewMode`: `auto` \\| `mobile` \\| `desktop`), задать вручную можно и параметром code-блока `viewMode: mobile`.\n\n## Тема и фон\n\nКнопка темы в навигации — иконка (☾ / ☀), переключает тёмную/светлую тему виджета. Когда вы переключаете тему самого Obsidian, выбор виджета сбрасывается на «auto» и снова следует глобальной теме. У виджета нет собственного цвета фона — виден фон заметки; чтобы вернуть, добавьте в `css/90-custom.css`: `.sf-root { --sf-root-bg: var(--sf-canvas); }`.\n\n## Тема и оформление\n\nОформление построено по `dashboard.html`: тональные слои без рамок, карточки со скруглением 1rem, при наведении фон карточки становится светлее, pill-фильтры, моно-чипы правил, акцентная кнопка. Переключатель темы «Тёмная / Светлая» — в правой части навигации (запоминается); `auto` следует теме Obsidian.\n\n## Кнопка «Наверх»\n\nПосле прокрутки вниз на 400px в правом нижнем углу прокручиваемой области заметки появляется круглая кнопка ↑ (акцентный градиент); клик плавно возвращает к началу страницы. Кнопка технически живёт в `<body>` (`position: fixed`) и сама подстраивает положение под область заметки.\n\n## Формат фильтра\n\n```json\n{ \"any\": [\"мысли\", \"zettel\"], \"all\": [], \"not\": [\"архив\"],\n  \"attrs\": [\"media\", \"task\"], \"types\": [\"audio\"], \"sources\": [\"lj\"],\n  \"period\": \"30d\", \"dateFrom\": \"2026-01-01\", \"dateTo\": \"2026-05-31\", \"day\": \"2026-05-14\", \"minBacklinks\": 3, \"text\": \"\", \"sort\": \"date-desc\" }\n```\n\n* `any` — хотя бы один тег (OR); `all` — все теги (AND); `not` — ни одного (NOT). Группы соединяются через AND. Тег `a` совпадает и с `a/b`.\n* `attrs`: `media photo video audio quote task link`. `period`: `all 7d 14d 30d 3m 1y`.\n* `sort`: `date-desc date-asc mtime-desc backlinks-desc length-desc alpha-asc`.\n* Быстрый режим (`quick`): `all | today | random | favorites`, применяется после фильтра; `random` берёт `randomCount` записей, «Перемешать» меняет только seed.\n\n## Данные — файл `data.json`\n\n**Что это.** `<vault>/.obsidian/plugins/journal-stream/data.json` — единственный рабочий файл плагина: настройки, смарт-подборки, избранное/закрепы и предпочтения интерфейса (раскладка, ширина, тема, вкладка). Создаётся сам при первом запуске; его же правит вкладка настроек и интерфейс ленты.\n**Как сбросить всё в дефолт.** Кнопка **«Сбросить всё»** в настройках плагина — либо отключите плагин, **удалите `data.json`** и включите снова. Код и CSS лежат отдельно; заметки плагин **никогда не изменяет**.\n\n```json\n{\n  \"version\": 3,\n  \"appVersion\": \"2.5.3\",\n  \"settings\": { \"...\": \"настройки (см. ниже)\" },\n  \"ui\":       { \"layout\": \"masonry\", \"fullWidth\": true, \"openInNewTab\": false, \"theme\": \"dark\", \"viewMode\": \"auto\" },\n  \"presets\":  [ { \"id\": \"...\", \"name\": \"...\", \"icon\": \"bolt\", \"description\": \"...\", \"quick\": \"all\", \"filter\": { } } ],\n  \"flags\":    { \"notes/путь/к/заметке.md\": { \"favorite\": true, \"pinned\": true } }\n}\n```\n\nИзбранное и закрепы живут в `flags`. Заметка также считается избранной, если у неё `favorite: true` во frontmatter или тег из `favoriteTags`. Файл можно править руками (плагин нужно перезагрузить); после правок убедитесь, что JSON валиден.\n\n### Ключи настроек (`settings`)\n\n| Ключ | По умолчанию | Описание |\n|---|---|---|\n| `sources` | `notes` | `[{id, label, folder, enabled}]`; пустой `folder` = весь vault |\n| `excludeFolders` / `excludeTags` | `scripts`, `.obsidian`, `templates` / — | что не показывать |\n| `dateFields` | `date, Date, created, дата, Дата, datetime, …` | поля frontmatter с датой (по порядку); формат — ISO или русский («1 октября 2024, 16:12»); если нет — дата из имени файла (`2024-10-01`) или создания |\n| `timeFallback` | `none` | откуда брать время, если в дате его нет: `none` \\| `ctime` \\| `mtime` (ещё читается поле `time`/`время`) |\n| `openInNewTab` | `false` | открывать заметку по клику на карточку в новой вкладке |\n| `hideSidebar` / `restoreSidebar` | `none` / `true` | скрывать боковые панели при открытии вкладки с лентой: `none` \\| `left` \\| `right` \\| `both`; возвращать при закрытии |\n| `popupView` | `false` | открывать заметку в плавающем окне просмотра (не в редакторе); бэклинки на карточках скрыты; Ctrl/Cmd+клик — в редакторе |\n| `quoteTags`, `favoriteTags`, `favoriteField` | `цитата…`, `избранное…`, `favorite` | как распознавать цитаты и избранное |\n| `columns` | `{ \"min\": 2, \"max\": 4 }` | число колонок карточек на десктопе (masonry и бенто) |\n| `minCardWidth` | `320` | минимальная ширина карточки, px: по ней считается, сколько колонок помещается; результат ограничивается `min`/`max` |\n| `fullWidth` | `true` | на всю ширину (также кнопка ⤢ в навигации, запоминается) |\n| `newNote` | `{mode: \"folder\", folder: \"notes\", rule: \"%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD hh-mm-ss\", fileName: \"YYYY-MM-DD hh-mm-ss\", open: true}` | куда создаётся «Новая заметка»: `mode` = `root` \\| `folder` \\| `rule`; токены правила: `YYYY MM MMMM DD D hh mm ss` (также `HH` = `hh`, `dd` = `DD`), `%%FOLDER_NAME` = `folder` |\n| `theme` / `nav` / `defaultView` / `layout` | `auto` / `true` / `stream` / `masonry` | оформление и стартовые экраны |\n| `pageSize`, `pageSizeMobile`, `excerptChars`, `randomCount`, `insightsCount`, `insightsOptions`, `topTags` | 24, 12, 420, 12, 3, [3, 6, 9, 12], 24 | размеры выборок |\n| `singleColumnBelow` | `560` | ширина блока (px), ниже которой включается один столбец и мобильный интерфейс |\n| `concurrency` | 8 | сколько заметок читать параллельно |\n| `debug` | `false` | подробный лог восстановления прокрутки в консоль (Ctrl+Shift+I) |\n| `autoIndex` | `true` | после открытия ленты в фоне индексировать тексты заметок — поиск находит и по тексту, а не только по заголовкам и тегам |\n| `deepScan` | `false` | прочитать тела **всех** заметок в фоне при открытии (точные типы/цитаты сразу; медленнее на больших vault) |\n| `showSourceBadge` | `false` | бейдж источника на карточке (при нескольких папках) |\n| `dql.dateExpr` | `file.cday` | какое выражение даты подставлять в DQL (раздел «Конструктор» — генератор запроса для Dataview; сам плагин Dataview не использует) |\n\n> Без `deepScan` тип карточки и атрибуты «цитаты/ссылки» определяются по тегам/вложениям (из `metadataCache`), а точно — после чтения тела при отрисовке карточки; поиск по тексту использует фоновую индексацию.\n\n## Откуда берутся данные заметки\n\n| Что | Источник в Obsidian |\n|---|---|\n| дата | frontmatter (`dateFields`) → имя файла → дата создания файла |\n| заголовок | frontmatter `title`, иначе имя файла |\n| теги | теги в тексте + `tags`/`tag` во frontmatter |\n| связи / обратные ссылки | `metadataCache.resolvedLinks` (вложения и ссылки / кто ссылается) |\n| задачи | `listItems` с чекбоксами |\n| медиа | вложения из `resolvedLinks` по расширению (фото, видео, аудио, canvas) |\n| тело заметки | `vault.cachedRead` — лениво, только для показанных карточек и индексации поиска |\n\nСписок заметок перечитывается при изменениях vault (с задержкой), по кнопке ⟳ в тулбаре и командой «Перечитать хранилище».\n\n## CSS — `css/`\n\nФайлы подключаются одним `<style>` по алфавиту имён (плагин читает их из своей папки при запуске и при смене настроек):\n\n| Файл | Содержимое |\n|---|---|\n| `00-tokens.css` | **все** цвета, радиусы, шрифты (светлая + тёмная тема); `--sf-quote-size`, `--sf-surface-hover` |\n| `10-base.css` | корень, кнопки, чипы, поля ввода, пустые состояния |\n| `12-host.css` | размещение в Obsidian: вкладка плагина, code-блок, окно истории версий |\n| `15-fullwidth.css` | режим «на всю ширину» (`.is-full`, `.sf-page-full`) |\n| `20-shell.css` | навигация, тулбар, крошки, сегменты раскладок |\n| `30-filters.css` | быстрые режимы, панель фильтров, формула, тег-билдер |\n| `35-menu.css`, `36-modal.css` | поиск и меню «Подборки»; модальные окна |\n| `40-card.css` / `41-card-types.css` | карточка и тела по типам, rich-link |\n| `45-skeleton.css` | шиммеры загрузки |\n| `50-feed.css` | masonry, timeline, bento |\n| `60-overview.css`, `70-collections.css`, `80-studio.css` | соответствующие экраны |\n| `85-responsive.css` | desktop ≥1280 · tablet 768–1279 · mobile <768 |\n| `90-custom.css` | **ваши** переопределения (подключается последним) |\n\nТема `auto` следует теме Obsidian. Классы начинаются с `sf-` и не затрагивают остальной интерфейс.\n\n## Структура\n\n```\njournal-stream/\n├─ manifest.json           id, версия, minAppVersion\n├─ main.js                 СОБИРАЕТСЯ: node tools/build.js (src + css + README внутри, ничего больше не нужно)\n├─ tools/\n│  ├─ build.js             сборщик main.js (без зависимостей)\n│  └─ main.template.js     класс Plugin + CommonJS-загрузчик (из src/ или из встроенного bundle)\n├─ src/\n│  ├─ plugin/              слой Obsidian\n│  │  ├─ index.js          сборка: ядро, вид, code-блок, команды, настройки, события vault\n│  │  ├─ view.js           ItemView — вкладка «Journal Stream»\n│  │  ├─ code-block.js     ```journal-stream\n│  │  ├─ block-params.js   разбор параметров блока\n│  │  ├─ settings-tab.js   вкладка в Settings\n│  │  └─ commands.js       ribbon и команды палитры\n│  ├─ app/                 композиция приложения\n│  │  ├─ main.js           createCore(plugin) — один раз; mount(core, …) — на каждый вид/блок\n│  │  ├─ shell.js          корень, тема, переключение экранов, восстановление прокрутки, toast, освобождение ресурсов\n│  │  ├─ state.js          реактивный стор (восстановление из session, UI-предпочтения → data.json)\n│  │  ├─ version.js        версия кода (единственный источник)\n│  │  ├─ actions.js        ВСЕ изменения состояния (enterView — со сбросом, openPreset/jumpToTag — с переносом)\n│  │  └─ open-note.js      открытие заметки (Ctrl/Cmd — новая вкладка)\n│  ├─ lib/                 чистые утилиты: dom, icons, date, ru, text, random, store, async, layout, search, misc\n│  ├─ model/               post.js (страница → пост), analyzer.js (разбор тела), media-kinds.js\n│  ├─ types/               реестр типов карточек: video audio canvas image quote tasks link text\n│  ├─ filters/             state, predicates, engine, sorters, periods, attrs, quick-modes, pipeline, formula, summary, dql, presets\n│  ├─ stats/               activity (карта, стрик, легенда), period (пульс месяца), tags, types\n│  ├─ services/            db (общая база data.json), storage, notes (metadataCache → страница), posts, session, scroll,\n│  │                       indexer, css-loader, md (MarkdownRenderer), changelog, media, content, flags, presets, theme-watch, config\n│  ├─ ui/                  common, card, feed, filters, overview, collections, studio (только отрисовка и вызов ctx.actions)\n│  └─ views/               overview, stream, bento, collections, studio, feed-view (фабрика), index\n├─ css/                    см. таблицу выше\n├─ img/                    desktop.png, mobile.png — скриншоты для README\n├─ tests/                  run.js, fake-dom.js, fake-app.js, fake-obsidian.js, fixtures.js, browser/ — в Obsidian не загружаются\n└─ README.md\n```\n\nПравила слоёв: `lib`, `model`, `types`, `filters`, `stats` — чистые функции без DOM и Obsidian API (тестируются в Node); `services` — доступ к vault/metadataCache/файлам; `ui` — отрисовка и вызов `ctx.actions`; `views` — сборка экранов; `plugin` — единственный слой, который знает про `Plugin`, `ItemView`, `PluginSettingTab`.\nМодуль подключается как `require(\"lib/dom\")` (путь от `src/`); `require(\"obsidian\")` возвращает API Obsidian. Новые `.js` файлы в `src/` подхватываются автоматически — список модулей нигде не ведётся.\n\n## Как расширять\n\n* **Новый тип карточки**: `src/types/<id>.js` (`{id, label, icon, match(post, feats)}`), включите в `types/index.js` (порядок = приоритет), добавьте `ui/card/bodies/<id>.js` с `render(ctx, post, feats, el)` и перечислите в `ui/card/bodies/index.js`; стили — в `css/41-card-types.css`.\n* **Новый экран**: `views/<id>.js` → `{id, title, icon, render(ctx, el)}` (можно вернуть функцию-деструктор), добавьте в `views/index.js`.\n* **Новое условие фильтра**: функция в `filters/predicates.js`, поле в `filters/state.js` (`defaultFilter`), при необходимости — в `formula.js` и `dql.js`.\n* **Новая настройка**: значение по умолчанию в `services/config.js` + поле в `plugin/settings-tab.js`.\n* **Новая команда**: `plugin/commands.js`.\n* **Своё оформление**: `css/90-custom.css` или переменные `--sf-*` из `00-tokens.css`.\n\n## История версий\n\nНомер версии показан на странице (бейдж `v2.5.3` в навигации; при `nav: false` — внизу) и по клику открывает это окно. После обновления плагина при первом открытии показывается уведомление «обновлён: vX → vY». Версия записывается в `data.json` (поле `appVersion`).\n\n### v2.5.3 — 2026-11-09\n- **Новый формат имени файла новой заметки: `YYYY-MM-DD hh-mm-ss`** (например `2026-11-09 10-19-25`). Добавлен токен `ss` (секунды); `HH` — то же, что `hh`, `dd` — то же, что `DD`. При обновлении прежние значения по умолчанию (`YYYY-MM-DD-hh-mm`) заменяются на новые; собственные правила не трогаются.\n\n### v2.5.2 — 2026-11-09\n- **«Новая заметка» всегда открывается в обычном редакторе.** При включённом окне просмотра (`popupView`) созданная заметка раньше открывалась в превью; теперь — сразу в редакторе (поведение «в новой вкладке» по-прежнему задаётся опцией открытия).\n\n### v2.5.1 — 2026-10-29\n- **Timeline: два столбца на планшете.** Раньше столбцы подбирались по минимальной ширине карточки (340 px) и после вычета колонки с подписью дня на планшете оставался один. Теперь: ширина блока < 560 px (телефон) — один столбец; от 560 px — два; на ширине < 900 px подпись дня переносится над столбцами и карточкам достаётся вся ширина. Проверяется в `tests/browser/layout_check.py` (360…1440 px).\n\n### v2.5.0 — 2026-10-27\n- **Окно просмотра: «Назад» и «Вперёд» по заметкам текущего представления.** Внизу окна — кнопки и счётчик «3 / 48»; список берётся из ленты/Бенто в том виде, как он показан (фильтры, сортировка, весь список, не только текущая страница) и фиксируется при открытии окна. С клавиатуры — ← и →. Переходы по внутренним ссылкам заметки не меняют список; если открыта заметка не из списка, кнопки неактивны. Кнопка «назад» в шапке окна по-прежнему возвращает по истории внутренних ссылок.\n\n### v2.4.0 — 2026-10-27\n- **Подборки: сортировка.** В шапке раздела — список и кнопка направления. Варианты: «Мой порядок», «По количеству заметок», «По свежести (последняя заметка)», «По активности за 30 дней», «По дате создания подборки», «По названию». Выбор запоминается (`ui.collSort`, `ui.collDir` в `data.json`). Первая плитка после сортировки — «герой» на две колонки.\n- **Конструктор: кнопка «К подборкам»** в шапке — из редактирования подборки (или нового фильтра) можно вернуться к списку, не закрывая плагин.\n- Подборки получили поле `createdAt`: у новых — момент сохранения, у встроенных и сохранённых ранее — момент первого запуска этой версии (с сохранением их порядка).\n\n### v2.3.5 — 2026-10-27\n- **Статистика: разрез по годам — выпадающий список** вместо горизонтальной полосы кнопок, которая не помещалась на экран («Общее» и годы с числом заметок). На мобильном список занимает всю ширину.\n- График «По годам» при большом числе лет подписывает не каждый столбец, а каждый N-й — подписи больше не наезжают друг на друга.\n\n### v2.3.4 — 2026-10-27\n- **Кнопка «назад» на телефоне закрывает окно заметки.** Если в окне открыто несколько заметок (переходы по внутренним ссылкам), «назад» сначала возвращает к предыдущей, на первой — закрывает окно. Окно регистрирует область клавиатуры Obsidian (Escape, как у штатных модальных окон) и слушает `popstate` веб-вью.\n\n### v2.3.3 — 2026-10-27\n- **Статистика: разрез по годам.** Над графиками «Когда вы пишете» и «По дням недели» появился переключатель «Общее / 2026 / 2025 / …». «Общее» — по выбранному периоду, годы — разрез по конкретному году; в подзаголовках указан год. Выбор запоминается на время сессии.\n\n### v2.3.2 — 2026-10-27\n- **Исправлена дата «14 января 1970».** Числовая дата в Unix-секундах (например `1200000000`) читалась как миллисекунды. Теперь числа и строки из 9–10 цифр понимаются как секунды, из 12–13 — как миллисекунды.\n- Любая дата раньше 1980 года считается ошибкой данных: запись берёт дату из имени файла или даты создания, а не уходит в 1970 год. Это работает во всех разделах, не только в статистике.\n\n### v2.3.1 — 2026-10-27\n- **Статистика: исправлена дата 1970.** Заметки без даты (ts = 0) больше не попадают в расчёты: все показатели считаются от первой датированной записи. Их число показано в подзаголовке («без даты, не учтены: N»).\n- **«Самые длинные записи»**: переключатель «Всё время» / «{текущий год}» / «По годам» — в последнем режиме показана самая длинная запись каждого года.\n- **Итоги**: отдельные плитки «заметок за все годы» и «заметок в {год} году»; график «По годам» всегда по всем годам, независимо от выбранного периода.\n\n### v2.3.0 — 2026-10-27\n- **Новый раздел «Статистика»** (`view: stats`): мини-статистика по автору.\n  - Итоги: заметок, активных дней, заметок за активный день, в неделю. Период: всё время / этот год / 12 месяцев.\n  - График «Когда вы пишете» по часам суток (только записи, где указано время) и по дням недели (с понедельника); пик подсвечен.\n  - Рекорды: лучшая и текущая серия дней подряд, самый плодотворный день и месяц, самая долгая пауза. Клик по рекорду открывает ленту на этом дне/месяце.\n  - «Самые длинные записи» — топ-10 по числу слов, клик открывает заметку; график «По годам».\n  - Раздел адаптивен (на мобильном рекорды в два столбца), расчёты — чистые функции в `src/stats/author.js`.\n\n### v2.2.1 — 2026-10-27\n- **Окно просмотра — по центру с затемнением** основного контента (лёгкое размытие); клик по затемнению или Esc закрывает, окно по-прежнему можно перетаскивать и менять его размер.\n- **Скрывать боковую панель при открытии ленты**: Settings → Journal Stream → «Скрывать боковую панель» (не скрывать / левую / правую / обе, ключ `hideSidebar`) и «Возвращать панель при закрытии» (`restoreSidebar`, по умолчанию да). Действует для вкладки с лентой, не для код-блока.\n\n### v2.2.0 — 2026-10-27\n- **Плавающее окно просмотра заметки** (опция «Открывать заметки в плавающем окне» в настройках плагина, кнопка-глаз в шапке ленты, «Плавающее окно просмотра» в «Настройках» на телефоне; параметр блока `popupView: true`, ключ `popupView`). Клик по карточке показывает заметку в режиме чтения в окне по центру поверх затемнённой ленты, а не в редакторе: окно перетаскивается за заголовок, меняет размер за угол, закрывается по Esc или крестиком; на телефоне — нижняя шторка. Кнопка ↗ — открыть в редакторе; **Ctrl/Cmd+клик** по карточке — тоже в редакторе. Внутренние ссылки заметки открываются в этом же окне (кнопка «назад»), клик по тегу применяет фильтр ленты.\n- В этом режиме **ссылки вперёд и назад скрыты**: на карточках и в мини-превью подборок нет счётчика бэклинков, в шапке окна — только дата и теги.\n\n### v2.1.4 — 2026-10-23\n- Новая заметка создаётся **только с атрибутом даты** (`date`): пустое свойство `tags` больше не добавляется.\n\n### v2.1.3 — 2026-10-22\n- **Язык месяца в названиях папок — в настройках**: `newNote.folderLang`, по умолчанию **English** → `notes/2026/2026-10-October/2026-10-22-00-31`; `ru` → `2026-10-Октябрь`. Отдельно — язык месяца в дате заметки (`newNote.dateLang`, по умолчанию `ru`: «16 октября 2026, 18:14»).\n\n### v2.1.2 — 2026-10-22\n- **Дата новой заметки задаётся правилом** (Settings → «Новая заметка» → «Дата в заметке», ключ `newNote.dateRule`). По умолчанию `D MMMM YYYY, hh:mm` → `16 октября 2026, 18:14` (месяц после «D » — в родительном падеже). Токены: `YYYY`, `MM`, `MMMM`, `DD`, `D`, `hh`, `mm`. Пример пути и даты показывается в настройках.\n- **Контраст градиентных кнопок**: подпись на заливке всегда берёт `--sf-primary-on` (стили темы Obsidian больше не делают её бледной); заливка в светлой теме темнее — белый текст читается.\n\n### v2.1.1 — 2026-10-22\n- **Установка из двух файлов**: `main.js` теперь собирается (`node tools/build.js`) в самодостаточный файл — модули, CSS и README внутри; достаточно `manifest.json` + `main.js`. Исправляет `ENOENT`/«не найдена папка src/» при неполном копировании. Папки `src/`, `css/` остаются исходниками; `css/90-custom.css` рядом с `main.js` по-прежнему подхватывается.\n- Загрузчик модулей встроен в `main.js` (`tools/main.template.js`); `src/core` удалён.\n\n### v2.1.0 — 2026-10-22\n- **Кнопка «Новая заметка»** в шапке (на телефоне — «＋» рядом с «Настройками») и команда палитры. Создаёт заметку с frontmatter (`date: \"16 октября 2026, 18:14\"` — формат задаётся правилом; **других свойств и тегов нет**) и открывает её; существующий файл не затирается (добавляется суффикс `-2`).\n- **Куда складывать** — Settings → Journal Stream → «Новая заметка»: в корень vault; в папку; по правилу, например `%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD hh-mm-ss` (`%%FOLDER_NAME` — папка из настроек; токены YYYY, MM, MMMM — месяц словом, DD, hh, mm, ss — секунды). Под полями показан пример получающегося пути.\n- Выравнивание по вертикали: кнопки справа от поиска стоят на одной линии с полем поиска, правая группа шапки — по верхней строке вкладок.\n\n### v2.0.0 — 2026-10-21\n**Виджет Dataview превращён в плагин Obsidian** (установка «скопировал — вставил», без сборщика: `main.js` + `src/*`).\n- **Без Dataview.** Заметки читаются из `metadataCache` (frontmatter, теги, ссылки, задачи, `resolvedLinks` для обратных ссылок) — список пересобирается при изменениях vault.\n- **Отдельная вкладка** «Journal Stream» (ribbon-иконка и команда «Открыть ленту»); состояние и прокрутка сохраняются при переходе в заметку и возврате.\n- **Code-блок** ```` ```journal-stream ```` для встраивания в заметки: `view`, `tags`, `exclude`, `period`, `search`, `layout`, `theme`, `nav`, `fullWidth`…\n- **Вкладка настроек** в Obsidian: папки-источники, исключения, поля даты, цвета/теги, колонки, ширины, индексация, сброс. Применяется сразу.\n- **Команды**: открыть ленту, по одному разделу (Обзор / Лента / Бенто / Подборки / Конструктор), вставить блок, перечитать хранилище.\n- **Данные — `data.json`** плагина (`loadData/saveData`); удалите файл или нажмите «Сбросить» в настройках — всё вернётся к умолчаниям.\n- Окно **«История версий»** по клику на бейдж версии (берётся из этого README).\n- Корректное освобождение ресурсов при закрытии вкладки/блока (слушатели, таймеры, кнопка «Наверх»).\n- Тесты адаптированы под API плагина (+ новые для вкладки, code-блока, настроек, чтения из metadataCache).\n- **Миграция с виджета 1.x**: `data/social_feed.json` не импортируется автоматически — перенесите настройки в окно настроек плагина (подборки можно скопировать в `data.json`, раздел `presets`), старую папку `scripts/social_feed` и dataviewjs-блоки можно удалить.\n\n### v1.6.0 — 2026-10-19\nМобильный интерфейс в один экран.\n- **Лента и Бенто на телефоне** — только разделы, кнопка «Фильтры (N)» и краткая сводка применённых условий. Все фильтры (поиск, даты, режим, подборки, теги, атрибуты, условия, порядок и вид) — в **модальном окне**; фильтры применяются сразу, «Показать N» закрывает окно.\n- **Разделы потоком**: кнопки переносятся на новую строку (без прокрутки); служебные переключатели (вид, тема, вкладка, ширина, версия) вынесены в окно **«Настройки»** (⚙). Короткая подпись конструктора — «Конструктор» (не путается с кнопкой «Фильтры»).\n- **Нет горизонтальной прокрутки** на телефоне и планшете: карта активности — 26 недель на телефоне, ячейки тянутся по ширине; DQL переносится по строкам; длинные теги и названия сжимаются; вкладки переносятся. Исправлена установка CSS-переменных через `style` в `h()`.\n- **Проверка раскладки в реальном браузере** (`tests/browser/layout_check.py`, Playwright/Chromium): 8 ширин × все экраны × обе темы + стресс-данные + окна «Фильтры» и «Настройки».\n- README: скриншоты `img/desktop.png` и `img/mobile.png` в начале.\n\n### v1.5.0 — 2026-10-18\n- **Теги — «подкладки» наборов**: Топ · Случайные (повторный клик перемешивает) · За год · Этот день (теги заметок, написанных в этот день в прошлые годы). Выбранные теги всегда остаются первыми.\n- **Порядок по времени** в ленте и бенто: кнопка «Новые ↓ / Старые ↑» в шапке (по умолчанию — сначала новые).\n- **Фильтры**: остались только атрибуты, ряд «Тип» убран (он дублировал атрибуты); клик по типу в диаграмме обзора и стандартные подборки теперь ставят атрибут. Подпись «FORMULA» убрана.\n- **Панель фильтров** компактнее: переключатели «Условия» и «Свернуть/Развернуть» — только иконки (на телефоне — кнопка «Фильтры (N)»). Защита от горизонтальной прокрутки на планшете (`overflow-x: clip`, перенос диапазона дат, сжимаемые элементы шапки).\n- «В этот день» — без даты в названии кнопки.\n- **Тема**: кнопка темы — только иконка (без подсказки и подписи); при переключении темы Obsidian выбор темы в виджете сбрасывается на «auto» (глобальная тема).\n- **Фон**: у самого виджета нет цвета фона — виден фон заметки Obsidian (вернуть: `.sf-root { --sf-root-bg: var(--sf-canvas); }` в `css/90-custom.css`).\n\n### v1.4.0 — 2026-10-17\n- **Фильтр дат «от» и «до»** рядом со строкой поиска (в шапке ленты/бенто и в панели конструктора). Текст, «от» и «до» — три независимых параметра: изменение любого сразу применяет фильтр; границы включительно; каждая дата снимается крестиком в формуле. Поддержан в DQL и в сохраняемых подборках (`dateFrom`, `dateTo`).\n- **Кнопка «Наверх»** (исправление): теперь `position: fixed` в `<body>` с положением по прокручиваемой области заметки — раньше `sticky` не срабатывал, если у родителя есть `overflow`. Появляется после 400px прокрутки; при перерисовке блока и уходе со страницы не плодится и убирается.\n- **Картинки** (исправление): centerCrop — рамка фиксированных пропорций 16:10, картинка заполняет её и обрезается по центру; при наведении ничего не меняется (убраны масштаб, фильтр и зависимость от естественного размера).\n\n### v1.3.0 — 2026-10-17\n- **Верхние кнопки** (вкладки разделов, кнопки справа, «Подборки», раскладки, главная кнопка) — скруглённые «пилюли» в цвет акцента с градиентом: неактивные — мягкий градиент, активная — полная заливка. Все кнопки на месте и на телефоне (кнопку ширины больше не прячем).\n- **Мобильный / десктопный вид вручную**: кнопки 📱 и 🖥 в навигации. «Мобильный» — как на телефоне даже на компьютере (узкая рамка, один столбец, свёрнутые фильтры); «десктопный» — колонки по `columns` даже на телефоне (блок не уже 760px). Повторный клик возвращает автоопределение; выбор запоминается (`ui.viewMode`).\n- **Прокрутка при возврате** (исправление): контейнер прокрутки определяется надёжно — по событиям прокрутки, подсказке из прошлого сеанса и известным контейнерам Obsidian; «ложные» обёртки с `overflow:auto` больше не дают `scrollTop = 0` при клике по карточке. Позиция удерживается 3 с после восстановления. `debug: true` в настройках пишет ход восстановления в консоль.\n\n### v1.2.0 — 2026-10-17\n- **Обзор по макету**: «Пульс месяца» — 4 карточки с графиком накопления, стриком по 7 дням, плотностью связей и разбивкой медиа + трендовые теги; годовой срез с картой активности и диаграммой типов. Плитки «Пространства» убраны.\n- **Карта активности** получила подписи месяцев и дней недели, легенду с диапазонами, пояснение «что такое квадраты» и сводку (всего, активных дней, рекорд).\n- **Случайные озарения**: число карточек выбирается (3 / 6 / 9 / 12, `insightsCount`, `insightsOptions`), запоминается; карточки раскладываются как в ленте.\n- **Карточки**: градиентная заливка как в подборках (оттенок зависит от типа), кнопка «Читать далее» убрана — вся карточка кликабельна.\n- **Навигация**: бренд-чип «Journal Stream» убран; вкладки растянуты на всю ширину шапки (на телефоне и планшете — отдельной строкой, у «Фильтры · DQL» короткая подпись), справа — версия и переключатели.\n- **Шиммеры загрузки** вместо пустого места: стартовая заглушка до загрузки модулей, затем «скелет» ленты, пока строится экран и раскладываются карточки.\n- **Поиск**: строка «по названию или тексту» в панели фильтров конструктора; автоиндексация текстов (`autoIndex`), поиск по всему тексту заметки, ё=е, устойчивость к нечитаемым заметкам.\n- **Прокрутка при возврате** (исправление): позиция читается до перерисовки, пока идёт восстановление новые значения не сохраняются, высота виджета резервируется, восстановление «удерживается» 1.5 с; прокрутка не прыгает вверх при «Показать ещё» и смене фильтров.\n\n### v1.1.0 — 2026-10-17\nОптимизация под телефон (один столбец).\n- Адаптивность по ширине самого блока (а не окна): `is-compact` < 900px, `is-mobile` < `singleColumnBelow` (560px) — работает и в узкой боковой панели.\n- Один столбец: Masonry, Bento, Подборки; Timeline без левой колонки — дата заголовком над карточками; зазоры 14px.\n- Навигация в две строки (бренд и переключатели · вкладки с прокруткой), заголовок, поиск на всю ширину, ниже — «Подборки», раскладка, обновление (раскладки — иконками).\n- Быстрые режимы — одна прокручиваемая строка (дата в «В этот день» скрыта); панель фильтров по умолчанию свёрнута до кнопки «Фильтры (N)» с числом активных условий (`collapsed: null` = авто).\n- Крупные цели касания (38–44px), поля 16px (iOS не масштабирует страницу), меню «Подборки» и подсказки тегов — на всю ширину, действия конструктора — сеткой 2×N, обзор: метрики по две в ряд, тепловая карта открывается на свежих неделях.\n- Новые настройки: `pageSizeMobile` (12 карточек за раз), `singleColumnBelow` (560).\n\n### v1.0.0 — 2026-10-17\nПервая версионированная сборка.\n- Введено версионирование: единый источник версии `app/version.js`, бейдж версии на странице со ссылкой на эту историю, уведомление после обновления, версия в файле данных.\n- Без изменений поведения относительно 0.5.0.\n\n### v0.5.0\n- Оформление по `dashboard.html`: тональные слои без рамок, карточки 1rem, hover «на ступень светлее», pill-фильтры, моно-чипы; переключатель темы в навигации.\n- Общий движок плиток для Masonry, Bento и «Подборок»: порядок слева направо, потом сверху вниз; первая подборка — «герой» на 2 колонки.\n- Клик по карточке открывает заметку; тег (чип и `#тег` в тексте) применяется на странице; опция открытия в новой вкладке.\n- Страница на всю ширину по умолчанию, при открытии заметки по карточке ширина снимается.\n- Дата и время как в заметках («1 октября 2024, 16:12»), русские форматы дат, `time`/`timeFallback`.\n- Восстановление прокрутки при возврате на страницу (фиксация при клике, игнор сбросов Obsidian).\n- Автодополнение тегов и кнопка «+» (мобильный Enter/«Готово»); кнопка «Наверх».\n- Формула показывает все условия фильтра; пустое состояние объясняет, что применено.\n\n### v0.4.0\n- Единый рабочий файл данных `data/social_feed.json` (настройки, подборки, избранное, UI-предпочтения; удалить — сброс).\n- Состояние сохраняется при возврате в заметку; вход в раздел всегда с дефолта; новый конструктор при каждом входе.\n- Строка поиска с мгновенными результатами и фоновой индексацией текстов; меню «Подборки»; сохранение/удаление подборок (с подтверждением); панель действий конструктора.\n- Колонки `columns.min/max` и `minCardWidth`; режим Flow удалён (остался Timeline: по две карточки в ряд).\n- Пульс месяца: «Добавлено фото/видео»; цитаты мельче; подсветка карточки при наведении.\n\n### v0.3.0\n- Дата в карточках в формате заметок; Timeline ограничен по ширине; картинки не «прыгают» при наведении.\n\n### v0.2.0\n- Папка по умолчанию `notes`; режим «на всю ширину» (кнопка ⤢, параметр `fullWidth`, `cssclasses: sf-page-full`).\n\n### v0.1.0\n- Первая сборка: экраны Обзор / Лента / Бенто / Подборки / Студия, типы карточек, фильтры и генератор DQL, смарт-подборки, README и тесты.\n\n> Записи 0.1–0.5 восстановлены задним числом по порядку доработок; даты у них не указаны.\n\n## Версионирование\n\nСхема `MAJOR.MINOR.PATCH`: **PATCH** — исправления без новых возможностей; **MINOR** — новые возможности и изменения оформления, совместимые с имеющимся `data.json`; **MAJOR** — несовместимые изменения (формат `data.json`, параметры code-блока). Как выпустить версию:\n1. Поднять `VERSION` и `RELEASED` в `src/app/version.js` и `version` в `manifest.json`; после любых правок `src/`, `css/` или README — **`node tools/build.js`** (тест проверяет, что `main.js` актуален).\n2. Добавить в этот README раздел `### vX.Y.Z — дата` вверху «Истории версий» и обновить строку версии под заголовком.\n3. Запустить `node tests/run.js` — тест проверит совпадение версий в коде и `manifest.json` и наличие записи в README.\nЕсли меняется формат `data.json` — увеличить `version` в `services/db.js` и добавить миграцию там же.\n\n## Тесты\n\nЗапускаются из папки проекта (в Obsidian не загружаются).\n\n```bash\nnode tests/run.js                                    # юнит- и сценарные тесты на заглушке DOM\npython3 tests/browser/layout_check.py                # раскладка в реальном Chromium (нужен playwright)\npython3 tests/browser/layout_check.py --shots        # + скриншоты img/desktop.png и img/mobile.png\n```\n\n**Node-тесты** прогоняют чистые модули, экраны и сценарии (поиск, сессия и сброс, меню подборок, сохранение/удаление, `data.json`) и слой плагина: чтение заметок из фиктивного `metadataCache`, регистрацию вида/блока/команд/настроек, открытие и закрытие вкладки, code-блок с параметрами, вкладку настроек и сброс. Копия папки плагина кладётся во временный vault — ваш `data.json` не затрагивается.\n**Браузерная проверка** открывает страницу-имитацию Obsidian (`tests/browser/harness.html`: настоящие модули и CSS плагина, фиктивные `app`/`plugin`/`obsidian`, ~50 заметок разных типов) на ширинах 360–1440px по всем экранам, раскладкам и обеим темам, со «стресс-данными» (очень длинные названия и теги) и проверяет, что **нет горизонтальной прокрутки**; на телефоне дополнительно открываются окна «Фильтры» и «Настройки».\nТесты **не заменяют** проверку в самом Obsidian.\n\n## Ограничения и диагностика\n\n* Тесты работают на заглушках Obsidian API; запуск в настоящем Obsidian не проверялся. Если плагин не стартует — сначала проверьте, что в папке плагина рядом с `main.js` лежит папка `src/` (иначе в уведомлении будет об этом сказано); затем откройте консоль (Ctrl+Shift+I) и найдите `[journal-stream]`; в интерфейсе появится уведомление об ошибке запуска.\n* Модули выполняются через встроенный загрузчик (в `main.js` они лежат как функции; при запуске из шаблона — читаются из `src/` через `new Function`): так работает «скопировал — вставил», но такой плагин не пройдёт проверку каталога сообщества Obsidian — он рассчитан на личное использование.\n* Рендер markdown в карточках — `MarkdownRenderer` Obsidian; при сбое показывается сырой текст (`[journal-stream] markdown fallback` в консоли).\n* Медиа ищутся через `metadataCache` (по имени файла, как вики-ссылки); если файла нет — карточка покажет «файл не найден».\n* Не реализовано из макетов: Canvas View как раскладка ленты, быстрый захват мысли (⌥N), 3D-граф, пакетная AI-транскрибация.\n* Раскладки Masonry/Bento/Подборки измеряют высоту карточек в браузере и пересчитываются при изменении размеров; если плитка «съехала», нажмите ⟳.\n* Восстановление прокрутки делается повторными попытками, пока карточки дорисовываются; если вы начали прокручивать сами, попытки прекращаются. Включите `debug` в `data.json`/настройках, чтобы увидеть ход в консоли.\n* Если подборка («В этот день» и др.) показывает пустую ленту при ненулевом счётчике — посмотрите формулу над лентой: в ней отображаются **все** применённые условия с кнопкой ✕.\n* Миграция с виджета 1.x: см. заметку в v2.0.0.\n",
+  readme: "# Journal Stream — плагин Obsidian\n\n**Версия 2.5.8** · [история версий](#история-версий) · исходник версии — `src/app/version.js` и `manifest.json`\n\n![Десктопная версия](img/desktop.png)\n\n![Мобильная версия](img/mobile.png)\n\n> Скриншоты сняты в headless-Chromium на тестовых данных (`tests/browser/layout_check.py --shots`); замените их своими из Obsidian, если хотите.\n\nЛента заметок в виде карточек «как в соцсети» по макетам *Obsidian Journal / Obsidian Stream*: поток (masonry / timeline), Bento-сетка,\nсмарт-подборки, конструктор фильтров с генератором DQL, обзор с пульсом месяца, поиск, мобильный интерфейс.\n**Плагин без зависимостей**: Dataview не нужен, сборщик не нужен — это обычные файлы, которые достаточно скопировать в папку плагинов.\n\n## Установка («скопировал — вставил»)\n\n1. Создайте папку `<vault>/.obsidian/plugins/journal-stream/` и положите в неё **два файла** из архива: `manifest.json` и `main.js`.\n   `main.js` — **собранный, самодостаточный**: все модули, стили и README встроены внутрь, папки `src/` и `css/` для работы не нужны (они в архиве — исходники для разработки).\n   Свои правки стилей: создайте рядом файл `css/90-custom.css` — он подключается последним.\n2. В Obsidian: **Settings → Community plugins** → отключите «Restricted mode», нажмите «Reload plugins» → включите **Journal Stream**.\n3. Откройте ленту: иконка в левой панели (ribbon), команда **«Journal Stream: Открыть ленту»** или код-блок в заметке (см. ниже).\n4. **Settings → Journal Stream** — укажите папки с заметками (по умолчанию `notes`; пусто — весь vault) и остальные параметры.\n\nСтруктура после установки:\n\n```\n.obsidian/plugins/journal-stream/\n├─ manifest.json\n├─ main.js            ← собранный файл: модули, стили и README внутри\n├─ css/90-custom.css  ← по желанию: ваши правки стилей\n└─ data.json          ← создаётся сам: настройки, подборки, избранное, предпочтения UI\n```\n\n> Плагин работает на мобильном Obsidian (`isDesktopOnly: false`). Обновление — замена файлов в папке плагина с сохранением `data.json` и перезагрузка плагина (или Obsidian). Если изменили `css/90-custom.css` — достаточно закрыть и снова открыть вкладку либо изменить любую настройку.\n\n## Как открыть ленту\n\n* **Вкладка**: ribbon-иконка, команда «Открыть ленту» или «Открыть раздел: Обзор / Лента / Бенто / Подборки / Конструктор». Вкладка запоминает раздел, фильтры и прокрутку: открыли заметку, нажали «назад» — вернулись на то же место.\n* **Блок в заметке** — встраивание ленты (например, на дашборд). Команда «Вставить блок journal-stream в заметку» добавляет заготовку.\n\n````markdown\n```journal-stream\nview: stream\ntags: мысли, daily\nexclude: архив\nperiod: 30d\nnav: false\n```\n````\n\nПараметры блока (одна строка — один параметр `ключ: значение`; все необязательны):\n\n| Параметр | Значения | Что делает |\n|---|---|---|\n| `view` | `overview` `stream` `bento` `collections` `stats` `studio` (или по-русски: Обзор, Лента, Бенто, Подборки, Статистика, Конструктор) | стартовый раздел (по умолчанию — из настроек) |\n| `layout` | `masonry` \\| `timeline` | раскладка ленты |\n| `theme` | `auto` \\| `dark` \\| `light` | тема блока |\n| `nav` | `true` \\| `false` | верхняя навигация (false — «чистый» экран без вкладок) |\n| `fullWidth` | `true` \\| `false` | на всю ширину заметки |\n| `openInNewTab` | `true` \\| `false` | открывать заметку по клику на карточку в новой вкладке |\n| `popupView` | `true` \\| `false` | открывать заметку в плавающем окне просмотра |\n| `viewMode` | `auto` \\| `mobile` \\| `desktop` | принудительный вид |\n| `tags` | список через запятую | заметки с любым из тегов (ANY) |\n| `alltags` | список | заметки со всеми тегами (ALL) |\n| `exclude` | список | исключить теги (NOT) |\n| `period` | `7d` `14d` `30d` `90d` `year` `all`… | период |\n| `search` | текст | стартовый поиск |\n| `sort` | `date-desc` `date-asc` `mtime-desc` `backlinks-desc` `length-desc` `alpha-asc` | сортировка |\n| `from` / `to` | `2026-01-01` | диапазон дат |\n| `day` | `2026-10-01` | конкретный день |\n| `id` | любая строка | ключ сохранения состояния: у нескольких блоков в одной заметке задавайте разные |\n\nНеизвестный параметр или непонятная строка не ломают блок — над лентой показывается предупреждение. Можно держать несколько блоков на странице.\nСтраница с блоком по умолчанию растягивается на всю ширину (кнопка ⤢ в навигации переключает); когда вы открываете заметку кликом по карточке, полная ширина с этой страницы снимается.\n\n## Настройки\n\n**Settings → Journal Stream** (применяются сразу к открытым вкладкам; блоки в заметках — при следующей отрисовке). Все значения хранятся в `data.json`; полный список ключей — в таблице ниже.\n\n| Группа | Что настраивается |\n|---|---|\n| Новая заметка | куда складывать (корень / папка / правило с датой), имя файла, открывать ли после создания |\n| Источники | папки с заметками (по одной в строке; пусто — весь vault), исключённые папки и теги, поля даты, откуда брать время, теги избранного и цитат |\n| Вид | раздел по умолчанию, тема, «на всю ширину», открытие заметок в новой вкладке, колонки min/max, минимальная ширина карточки, порог мобильного вида, размер «страницы» (десктоп / телефон), бейдж источника |\n| Поиск и диагностика | ленивый полнотекстовый поиск, необязательный фоновый анализ, подробный лог (`debug`) |\n| Данные | «Сбросить всё» (с подтверждением) |\n\n## Экраны\n\n| view | Что это | Из макетов |\n|---|---|---|\n| `overview` | **Пульс месяца** — 4 карточки: график накопления заметок (с динамикой к прошлому месяцу), стрик с кружками последних 7 дней, связи с плотностью графа, медиа (фото / видео / аудио) + полоса трендовых тегов; **случайные озарения** (3 / 6 / 9 / 12 карточек, выбор запоминается; 🎲 перемешивает); **годовой срез** — карта активности с подписями месяцев и дней недели, легендой и сводкой (клик по дню → лента) и кольцевая диаграмма типов заметок (клик по типу → лента) | Overview & Pulse |\n| `stream` | Лента карточек: **строка поиска** (результаты сразу при вводе), меню **«Подборки»**, быстрые режимы (Все / В этот день / Рандомные 🎲 / Избранное), формула фильтра, конструктор тегов ANY/ALL/NOT, атрибуты, раскладки Masonry и Timeline | Flow Stream |\n| `bento` | Те же данные в сетке-мозаике: у каждой плитки своя высота, видео и canvas шире (2 колонки), цитаты и аудио с цветным фоном. **Порядок — слева направо, затем сверху вниз** | Bento Grid |\n| `collections` | Галерея смарт-подборок: правила, счётчик, мини-превью заметок **с двумя строками текста**; **вся карточка кликабельна и открывает подборку в Бенто** (кнопка «Лента» — в ленте); ✎ редактировать, 🗑 удалить (с подтверждением), 🎲 для случайных | Smart Collections |\n| `studio` | Конструктор: название/иконка/режим, теги, атрибуты, период, порог бэклинков, сортировка, источники, поиск; справа — живой отклик (число и время) и готовый **DQL** с копированием. Панель действий вверху: **Сохранить**, **Сохранить как новую**, **Удалить**, Сбросить, Открыть в Бенто | Query Studio / Tag Builder |\n\n## Состояние, прокрутка и сброс\n\n* **Вернулись на страницу** (ушли открыть заметку и нажали «назад»): раздел, фильтры, быстрый режим, раскладка, «Показать ещё», текст поиска и **положение прокрутки** восстанавливаются. Позиция фиксируется в момент клика по карточке, а события прокрутки, которые Obsidian генерирует при смене заметки, игнорируются; восстановление повторяется, пока карточки дорисовываются. Состояние живёт в памяти окна Obsidian и **не пишется на диск** — после перезапуска Obsidian лента стартует с чистого листа.\n* **Вход в раздел через навигацию** (Обзор → Лента → Бенто → Подборки → Фильтры) всегда начинается с дефолта: без фильтров, режим «Все», первая страница, **новый пустой конструктор**.\n* Переходы «с переносом» не сбрасывают ничего: «Открыть подборку», клик по тегу на обзоре, клик по дню на карте активности, клик по типу в диаграмме, «Редактировать» подборку.\n* На диск (в `data.json`, раздел `ui`) сохраняются только предпочтения: раскладка ленты и «на всю ширину».\n\n## Поиск\n\nПоиск **по названию или тексту** есть везде, где есть фильтры: в шапке «Ленты» и «Бенто» и отдельной строкой в панели «Фильтры». Результаты обновляются при вводе (задержка 0,15 с); несколько слов — условие «И»; регистр и «ё/е» не важны.\n\nПоиск разделён на два этапа. Сначала по данным `metadataCache` отбираются заметки по тегам, датам, источникам, атрибутам и другим активным условиям. Для полнотекстового запроса плагин проверяет название, имя файла и теги; если запрос не найден в этих данных, читает тело заметки через `vault.cachedRead()` и проверяет точное вхождение слов. Чтение ограничено двумя параллельными задачами, выполняется порциями и отменяется при изменении запроса. Полные тексты не сохраняются в собственном поисковом кэше плагина. `cachedRead()` использует механизм кэширования Obsidian. Без текстового запроса тела заметок не читаются специально ради поиска; карточки первой страницы читают свои заметки по мере отображения. Фильтры «Цитаты» и «Со ссылками», признаки которых могут находиться только в теле, запускают анализ только после включения соответствующего фильтра и только для оставшихся кандидатов. Одна нечитаемая заметка не прерывает поиск по остальным. Esc или ✕ очищают поле.\n\n**Фильтр дат.** Рядом со строкой поиска два поля даты — «от» и «до». Текст, «от» и «до» — **три независимых параметра**: можно задать любой из них, любые два или все три; при изменении любого фильтр применяется сразу, границы включительны. Условия видны в формуле над лентой (каждое снимается крестиком) и попадают в DQL и в сохраняемые подборки. Дата заметки — та же, что в карточке (поле даты → имя файла → дата создания). Список заметок из MetadataCache общий для открытых видов; ⟳ обновляет его и сбрасывает кэш вычисленных признаков.\n\n## Подборки: меню, сохранение, удаление\n\n* **Меню «Подборки ▾»** в панели ленты/бенто: список сохранённых подборок со счётчиками — клик применяет подборку, не покидая экран. Внизу — поле «Название» и кнопка **Сохранить**: текущий фильтр и режим сохраняются как подборка.\n* **Удаление**: 🗑 в меню, на карточке подборки или кнопка «Удалить» в конструкторе. Первый клик превращает кнопку в «Удалить?», второй — подтверждает (через 2,5 с подтверждение снимается).\n* В **конструкторе** «Сохранить подборку» требует название; для открытой существующей подборки доступны «Сохранить изменения» и «Сохранить как новую».\n* Подборки лежат в `data.json` (`presets`) и правятся руками.\n\n## Раскладки\n\n| | Что делает |\n|---|---|\n| **Masonry** (экран «Лента») | карточки разной высоты; каждая занимает самое короткое место (при равенстве — левее), поэтому порядок читается слева направо и сверху вниз, а высота «строки» ни к чему не привязана. Число колонок — `columns.min…max` по ширине блока |\n| **Timeline** (экран «Лента») | лента по дням с вертикальной линией; внутри дня **по две карточки в ряд одинаковой высоты**, если ширины мало — по одной. Режим Flow удалён как дубликат Timeline (старое значение `flow` читается как `timeline`) |\n| **Bento** (экран «Бенто», а также «Подборки») | тот же движок плиток, но видео/canvas (и первая подборка-«герой») занимают две колонки. Число колонок — те же `columns` |\n\nРазмер текста цитат — `--sf-quote-size` (по умолчанию `calc(17px / 1.5)`), меняется в `css/90-custom.css`.\n\n## Типы карточек\n\nТип определяется автоматически (приоритет сверху вниз), либо явно через frontmatter `type: audio|video|image|quote|tasks|link|canvas|text`.\n\n| Тип | Условие | Тело карточки |\n|---|---|---|\n| video | в заметке встроено видео (`![[x.mp4]]`) | плеер + текст |\n| audio | встроено аудио (`![[x.m4a]]`) | плеер с «волной» и прогрессом + текст |\n| canvas | встроен `.canvas` | плитка «Открыть в Canvas» + текст |\n| image | встроены изображения | сетка до 4 фото в рамке 16:10, centerCrop (обрезка по центру), «+N»; при наведении не меняется |\n| quote | тег из `quoteTags` (`#цитата`…) или цитаты занимают > 40% текста | крупная цитата (`> [!quote] Автор`) + остальной текст |\n| tasks | ≥ 2 задач `- [ ]` | прогресс-бар + первые 6 задач |\n| link | внешний URL и < 45 слов | превью ссылки (домен/адрес) |\n| text | всё остальное | markdown-превью (обрезается «…»; открыть заметку целиком — клик по карточке) |\n\nВики-ссылки `[[…]]` внутри текста стилизуются как в `DESIGN.md` (моно-шрифт, фиолетовая плашка). В подборках и живом отклике заметки показываются как **rich-link** с иконкой типа, датой и числом связей.\n\n**Дата и время** в карточке показываются в формате самих заметок: «1 октября 2024, 16:12». Дата берётся из первого найденного поля `dateFields` (frontmatter), иначе из имени файла (`YYYY-MM-DD`), иначе из даты создания файла. Распознаются форматы `2024-10-01 16:12`, `2024-10-01T16:12`, `01.10.2024 16:12` и русские `1 октября 2024, 16:12` / `1 окт 2024 г. в 16:12`. Если в поле даты нет времени, оно берётся из отдельного поля `time` / `время`; можно также включить `timeFallback: \"ctime\"` (или `\"mtime\"`) — тогда время подставляется из даты создания (изменения) файла. Без времени показывается только дата.\n\n## Клики по карточке\n\nРежим «плавающее окно просмотра» (кнопка-глаз в шапке / настройка `popupView`) открывает заметку в окне чтения поверх ленты — см. v2.2.0; Ctrl/Cmd+клик всегда открывает в редакторе.\n\n* **Клик по карточке** (по свободному месту) открывает заметку; по тегу, ссылке, кнопке, плееру — срабатывает сам элемент. Вкладку выбирает настройка «открывать в новой вкладке» (кнопка в навигации, `openInNewTab`); Ctrl/Cmd+клик или средняя кнопка — всегда новая вкладка.\n* **Клик по тегу** (чип в футере карточки или `#тег` в тексте) применяет тег **на этой странице** как фильтр — глобальный поиск Obsidian не открывается. В «Обзоре» и «Подборках» клик по тегу переносит в ленту с этим фильтром.\n* `[[Вики-ссылки]]` внутри текста открываются по тем же правилам, что и заголовок.\n\n## Мобильная версия\n\nИнтерфейс подстраивается под ширину самого блока: **< 560px** — один столбец и мобильный интерфейс (`is-mobile`), **< 900px** — компактный (`is-compact`). На телефоне экран максимально освобождён — в «Ленте» и «Бенто» остаются только три вещи:\n\n1. **Разделы** — кнопки идут потоком и переносятся на новую строку, если не хватает места (никакой прокрутки); рядом круглая кнопка **⚙ «Настройки»**.\n2. **Кнопка «Фильтры (N)»** — открывает **модальное окно** со всеми фильтрами: условия «Применено», поиск и даты (от/до), режим (Все / В этот день / Рандомные / Избранное), подборки, теги (Топ / Случайные / За год / Этот день), атрибуты, условия (период, связи, сортировка, источники), порядок и вид (Новые/Старые, Masonry/Timeline). Фильтры применяются сразу; нижняя панель: «Сбросить», «Перечитать хранилище» и «Показать N заметок» (закрывает окно). Esc, ✕ или тап по затемнению тоже закрывают его.\n3. **Краткая сводка** применённых условий (подборка, режим, теги, атрибуты, поиск, даты, период…) и число заметок; тап по сводке открывает то же окно. Нет условий — «Без фильтров · сначала новые».\n\n**«Настройки»** (⚙) — окно с переключателями, которые на телефоне не занимают место в шапке: вид (авто / мобильный / десктопный), тема (как в Obsidian / светлая / тёмная), открывать заметки в новой вкладке, страница на всю ширину, версия со ссылкой на историю.\n\nОстальное на телефоне: карта активности на обзоре — за последние 26 недель и помещается в ширину; блок кода DQL переносится по строкам; длинные теги и названия сжимаются с многоточием; карточек за раз — `pageSizeMobile`; крупные цели касания; поля 16px (iOS не увеличивает страницу). **Горизонтальной прокрутки нет** — ни у страницы, ни внутри виджета (проверяется в реальном браузере, см. «Тесты»). «Конструктор» (`studio`) на телефоне сохраняет обычную панель фильтров. Оформление — `css/85-responsive.css`, `css/36-modal.css`.\n\n## Теги, сортировка и атрибуты\n\n* **Наборы тегов** (вкладки над чипами в панели фильтров): **Топ** — самые частые; **Случайные** — случайная выборка, повторный клик перемешивает; **За год** — самые частые за последние 12 месяцев; **Этот день** — теги заметок, написанных в этот день в прошлые годы. Поле ввода с автодополнением ищет по всем тегам вне зависимости от набора.\n* **Сортировка по времени**: кнопка «Новые ↓» / «Старые ↑» в шапке ленты и бенто; по умолчанию — сначала новые. Другие варианты сортировки (связи, длина, алфавит) — в «Условиях» панели и в конструкторе.\n* **Атрибуты** (С медиа, Фото, Видео, Аудио, Цитаты, Задачи, Со ссылками) — единственный способ фильтровать по виду контента; прежний ряд «Тип» убран как дублирующий.\n\n## Мобильный и десктопный вид вручную\n\nВ правой части навигации две кнопки: 📱 «мобильный вид» и 🖥 «десктопный вид». **Мобильный** показывает интерфейс как на телефоне даже на компьютере (узкая рамка по центру, один столбец, фильтры свёрнуты) — удобно проверять и настраивать. **Десктопный** показывает колонки (`columns.min…max`) и широкую шапку даже на узком экране телефона (блок не уже 760px, страницу можно прокрутить вбок). Повторный клик по включённой кнопке возвращает автоопределение по ширине. Выбор запоминается в `data.json` (`ui.viewMode`: `auto` \\| `mobile` \\| `desktop`), задать вручную можно и параметром code-блока `viewMode: mobile`.\n\n## Тема и фон\n\nКнопка темы в навигации — иконка (☾ / ☀), переключает тёмную/светлую тему виджета. Когда вы переключаете тему самого Obsidian, выбор виджета сбрасывается на «auto» и снова следует глобальной теме. У виджета нет собственного цвета фона — виден фон заметки; чтобы вернуть, добавьте в `css/90-custom.css`: `.sf-root { --sf-root-bg: var(--sf-canvas); }`.\n\n## Тема и оформление\n\nОформление построено по `dashboard.html`: тональные слои без рамок, карточки со скруглением 1rem, при наведении фон карточки становится светлее, pill-фильтры, моно-чипы правил, акцентная кнопка. Переключатель темы «Тёмная / Светлая» — в правой части навигации (запоминается); `auto` следует теме Obsidian.\n\n## Кнопка «Наверх»\n\nПосле прокрутки вниз на 400px в правом нижнем углу прокручиваемой области заметки появляется круглая кнопка ↑ (акцентный градиент); клик плавно возвращает к началу страницы. Кнопка технически живёт в `<body>` (`position: fixed`) и сама подстраивает положение под область заметки.\n\n## Формат фильтра\n\n```json\n{ \"any\": [\"мысли\", \"zettel\"], \"all\": [], \"not\": [\"архив\"],\n  \"attrs\": [\"media\", \"task\"], \"types\": [\"audio\"], \"sources\": [\"lj\"],\n  \"period\": \"30d\", \"dateFrom\": \"2026-01-01\", \"dateTo\": \"2026-05-31\", \"day\": \"2026-05-14\", \"minBacklinks\": 3, \"text\": \"\", \"sort\": \"date-desc\" }\n```\n\n* `any` — хотя бы один тег (OR); `all` — все теги (AND); `not` — ни одного (NOT). Группы соединяются через AND. Тег `a` совпадает и с `a/b`.\n* `attrs`: `media photo video audio quote task link`. `period`: `all 7d 14d 30d 3m 1y`.\n* `sort`: `date-desc date-asc mtime-desc backlinks-desc length-desc alpha-asc`.\n* Быстрый режим (`quick`): `all | today | random | favorites`, применяется после фильтра; `random` берёт `randomCount` записей, «Перемешать» меняет только seed.\n\n## Данные — файл `data.json`\n\n**Что это.** `<vault>/.obsidian/plugins/journal-stream/data.json` — единственный рабочий файл плагина: настройки, смарт-подборки, избранное/закрепы и предпочтения интерфейса (раскладка, ширина, тема, вкладка). Создаётся сам при первом запуске; его же правит вкладка настроек и интерфейс ленты.\n**Как сбросить всё в дефолт.** Кнопка **«Сбросить всё»** в настройках плагина — либо отключите плагин, **удалите `data.json`** и включите снова. Код и CSS лежат отдельно; заметки плагин **никогда не изменяет**.\n\n```json\n{\n  \"version\": 3,\n  \"appVersion\": \"2.5.3\",\n  \"settings\": { \"...\": \"настройки (см. ниже)\" },\n  \"ui\":       { \"layout\": \"masonry\", \"fullWidth\": true, \"openInNewTab\": false, \"theme\": \"dark\", \"viewMode\": \"auto\" },\n  \"presets\":  [ { \"id\": \"...\", \"name\": \"...\", \"icon\": \"bolt\", \"description\": \"...\", \"quick\": \"all\", \"filter\": { } } ],\n  \"flags\":    { \"notes/путь/к/заметке.md\": { \"favorite\": true, \"pinned\": true } }\n}\n```\n\nИзбранное и закрепы живут в `flags`. Заметка также считается избранной, если у неё `favorite: true` во frontmatter или тег из `favoriteTags`. Файл можно править руками (плагин нужно перезагрузить); после правок убедитесь, что JSON валиден.\n\n### Ключи настроек (`settings`)\n\n| Ключ | По умолчанию | Описание |\n|---|---|---|\n| `sources` | `notes` | `[{id, label, folder, enabled}]`; пустой `folder` = весь vault |\n| `excludeFolders` / `excludeTags` | `scripts`, `.obsidian`, `templates` / — | что не показывать |\n| `dateFields` | `date, Date, created, дата, Дата, datetime, …` | поля frontmatter с датой (по порядку); формат — ISO или русский («1 октября 2024, 16:12»); если нет — дата из имени файла (`2024-10-01`) или создания |\n| `timeFallback` | `none` | откуда брать время, если в дате его нет: `none` \\| `ctime` \\| `mtime` (ещё читается поле `time`/`время`) |\n| `openInNewTab` | `false` | открывать заметку по клику на карточку в новой вкладке |\n| `hideSidebar` / `restoreSidebar` | `none` / `true` | скрывать боковые панели при открытии вкладки с лентой: `none` \\| `left` \\| `right` \\| `both`; возвращать при закрытии |\n| `popupView` | `false` | открывать заметку в плавающем окне просмотра (не в редакторе); бэклинки на карточках скрыты; Ctrl/Cmd+клик — в редакторе |\n| `quoteTags`, `favoriteTags`, `favoriteField` | `цитата…`, `избранное…`, `favorite` | как распознавать цитаты и избранное |\n| `columns` | `{ \"min\": 2, \"max\": 4 }` | число колонок карточек на десктопе (masonry и бенто) |\n| `minCardWidth` | `320` | минимальная ширина карточки, px: по ней считается, сколько колонок помещается; результат ограничивается `min`/`max` |\n| `fullWidth` | `true` | на всю ширину (также кнопка ⤢ в навигации, запоминается) |\n| `newNote` | `{mode: \"folder\", folder: \"notes\", rule: \"%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD hh-mm-ss\", fileName: \"YYYY-MM-DD hh-mm-ss\", open: true}` | куда создаётся «Новая заметка»: `mode` = `root` \\| `folder` \\| `rule`; токены правила: `YYYY MM MMMM DD D hh mm ss` (также `HH` = `hh`, `dd` = `DD`), `%%FOLDER_NAME` = `folder` |\n| `theme` / `nav` / `defaultView` / `layout` | `auto` / `true` / `stream` / `masonry` | оформление и стартовые экраны |\n| `pageSize`, `pageSizeMobile`, `excerptChars`, `randomCount`, `insightsCount`, `insightsOptions`, `topTags` | 24, 12, 420, 12, 3, [3, 6, 9, 12], 24 | размеры выборок |\n| `singleColumnBelow` | `560` | ширина блока (px), ниже которой включается один столбец и мобильный интерфейс |\n| `concurrency` | 3 | одновременное чтение заметок (верхний предел — 3; полнотекстовый поиск использует не более 2 задач) |\n| `debug` | `false` | подробный лог восстановления прокрутки в консоль (Ctrl+Shift+I) |\n| `autoIndex` | `false` | устаревший параметр; больше не запускает индексацию для полнотекстового поиска |\n| `deepScan` | `false` | необязательный фоновый анализ всех заметок для точного определения контентных типов и атрибутов (например, цитат и внешних ссылок) |\n| `showSourceBadge` | `false` | бейдж источника на карточке (при нескольких папках) |\n| `dql.dateExpr` | `file.cday` | какое выражение даты подставлять в DQL (раздел «Конструктор» — генератор запроса для Dataview; сам плагин Dataview не использует) |\n\n> Без `deepScan` типы и атрибуты по содержимому определяются по мере чтения карточек; для всего хранилища их можно заранее проанализировать, включив `deepScan`. Полнотекстовый поиск от этой настройки не зависит и работает лениво.\n\n## Откуда берутся данные заметки\n\n| Что | Источник в Obsidian |\n|---|---|\n| дата | frontmatter (`dateFields`) → имя файла → дата создания файла |\n| заголовок | frontmatter `title`, иначе имя файла |\n| теги | теги в тексте + `tags`/`tag` во frontmatter |\n| связи / обратные ссылки | `metadataCache.resolvedLinks` (вложения и ссылки / кто ссылается) |\n| задачи | `listItems` с чекбоксами |\n| медиа | вложения из `resolvedLinks` по расширению (фото, видео, аудио, canvas) |\n| тело заметки | `vault.cachedRead` — лениво, для показанных карточек и только для кандидатов активного полнотекстового поиска |\n\nСписок заметок перечитывается при изменениях vault (с задержкой), по кнопке ⟳ в тулбаре и командой «Перечитать хранилище».\n\n## CSS — `css/`\n\nФайлы подключаются одним `<style>` по алфавиту имён (плагин читает их из своей папки при запуске и при смене настроек):\n\n| Файл | Содержимое |\n|---|---|\n| `00-tokens.css` | **все** цвета, радиусы, шрифты (светлая + тёмная тема); `--sf-quote-size`, `--sf-surface-hover` |\n| `10-base.css` | корень, кнопки, чипы, поля ввода, пустые состояния |\n| `12-host.css` | размещение в Obsidian: вкладка плагина, code-блок, окно истории версий |\n| `15-fullwidth.css` | режим «на всю ширину» (`.is-full`, `.sf-page-full`) |\n| `20-shell.css` | навигация, тулбар, крошки, сегменты раскладок |\n| `30-filters.css` | быстрые режимы, панель фильтров, формула, тег-билдер |\n| `35-menu.css`, `36-modal.css` | поиск и меню «Подборки»; модальные окна |\n| `40-card.css` / `41-card-types.css` | карточка и тела по типам, rich-link |\n| `45-skeleton.css` | шиммеры загрузки |\n| `50-feed.css` | masonry, timeline, bento |\n| `60-overview.css`, `70-collections.css`, `80-studio.css` | соответствующие экраны |\n| `85-responsive.css` | desktop ≥1280 · tablet 768–1279 · mobile <768 |\n| `90-custom.css` | **ваши** переопределения (подключается последним) |\n\nТема `auto` следует теме Obsidian. Классы начинаются с `sf-` и не затрагивают остальной интерфейс.\n\n## Структура\n\n```\njournal-stream/\n├─ manifest.json           id, версия, minAppVersion\n├─ main.js                 СОБИРАЕТСЯ: node tools/build.js (src + css + README внутри, ничего больше не нужно)\n├─ tools/\n│  ├─ build.js             сборщик main.js (без зависимостей)\n│  └─ main.template.js     класс Plugin + CommonJS-загрузчик (из src/ или из встроенного bundle)\n├─ src/\n│  ├─ plugin/              слой Obsidian\n│  │  ├─ index.js          сборка: ядро, вид, code-блок, команды, настройки, события vault\n│  │  ├─ view.js           ItemView — вкладка «Journal Stream»\n│  │  ├─ code-block.js     ```journal-stream\n│  │  ├─ block-params.js   разбор параметров блока\n│  │  ├─ settings-tab.js   вкладка в Settings\n│  │  └─ commands.js       ribbon и команды палитры\n│  ├─ app/                 композиция приложения\n│  │  ├─ main.js           createCore(plugin) — один раз; mount(core, …) — на каждый вид/блок\n│  │  ├─ shell.js          корень, тема, переключение экранов, восстановление прокрутки, toast, освобождение ресурсов\n│  │  ├─ state.js          реактивный стор (восстановление из session, UI-предпочтения → data.json)\n│  │  ├─ version.js        версия кода (единственный источник)\n│  │  ├─ actions.js        ВСЕ изменения состояния (enterView — со сбросом, openPreset/jumpToTag — с переносом)\n│  │  └─ open-note.js      открытие заметки (Ctrl/Cmd — новая вкладка)\n│  ├─ lib/                 чистые утилиты: dom, icons, date, ru, text, random, store, async, layout, search, misc\n│  ├─ model/               post.js (страница → пост), analyzer.js (разбор тела), media-kinds.js\n│  ├─ types/               реестр типов карточек: video audio canvas image quote tasks link text\n│  ├─ filters/             state, predicates, engine, sorters, periods, attrs, quick-modes, pipeline, formula, summary, dql, presets\n│  ├─ stats/               activity (карта, стрик, легенда), period (пульс месяца), tags, types\n│  ├─ services/            db (общая база data.json), storage, notes (metadataCache → страница), posts, session, scroll,\n│  │                       indexer, css-loader, md (MarkdownRenderer), changelog, media, content, flags, presets, theme-watch, config\n│  ├─ ui/                  common, card, feed, filters, overview, collections, studio (только отрисовка и вызов ctx.actions)\n│  └─ views/               overview, stream, bento, collections, studio, feed-view (фабрика), index\n├─ css/                    см. таблицу выше\n├─ img/                    desktop.png, mobile.png — скриншоты для README\n├─ tests/                  run.js, fake-dom.js, fake-app.js, fake-obsidian.js, fixtures.js, browser/ — в Obsidian не загружаются\n└─ README.md\n```\n\nПравила слоёв: `lib`, `model`, `types`, `filters`, `stats` — чистые функции без DOM и Obsidian API (тестируются в Node); `services` — доступ к vault/metadataCache/файлам; `ui` — отрисовка и вызов `ctx.actions`; `views` — сборка экранов; `plugin` — единственный слой, который знает про `Plugin`, `ItemView`, `PluginSettingTab`.\nМодуль подключается как `require(\"lib/dom\")` (путь от `src/`); `require(\"obsidian\")` возвращает API Obsidian. Новые `.js` файлы в `src/` подхватываются автоматически — список модулей нигде не ведётся.\n\n## Как расширять\n\n* **Новый тип карточки**: `src/types/<id>.js` (`{id, label, icon, match(post, feats)}`), включите в `types/index.js` (порядок = приоритет), добавьте `ui/card/bodies/<id>.js` с `render(ctx, post, feats, el)` и перечислите в `ui/card/bodies/index.js`; стили — в `css/41-card-types.css`.\n* **Новый экран**: `views/<id>.js` → `{id, title, icon, render(ctx, el)}` (можно вернуть функцию-деструктор), добавьте в `views/index.js`.\n* **Новое условие фильтра**: функция в `filters/predicates.js`, поле в `filters/state.js` (`defaultFilter`), при необходимости — в `formula.js` и `dql.js`.\n* **Новая настройка**: значение по умолчанию в `services/config.js` + поле в `plugin/settings-tab.js`.\n* **Новая команда**: `plugin/commands.js`.\n* **Своё оформление**: `css/90-custom.css` или переменные `--sf-*` из `00-tokens.css`.\n\n## История версий\n\n### v2.5.8 — 2026-12-15\n\n- Полнотекстовый поиск больше не делает искусственную паузу после каждых 8 заметок: передача управления интерфейсу выполняется раз в 128 заметок через короткий `setTimeout(0)`.\n- Поиск обрабатывает до 3 заметок параллельно (в пределах лимита чтения), а не только 2.\n- Совпадения показываются постепенно, по мере проверки файлов; статус отображает количество проверенных заметок и найденных результатов.\n- Вместо нормализации и копирования всего тела каждого файла для поиска применяются заранее подготовленные case-insensitive matchers; `е` в запросе совпадает с `е` и `ё` в тексте.\n- Увеличен debounce поля поиска до 220 мс, чтобы сократить количество отменённых повторных проходов при наборе.\n\n### v2.5.7 — 2026-12-15\n- **Заглушки остаются до готовности экрана**: skeleton больше не удаляется до завершения `collectAsync()`; пустого экрана во время построения списка быть не должно.\n- **Упрощён граф ссылок**: вместо двух глобальных графов `Map<path, Set<...>>` используются индекс исходящих путей `Map<source, string[]>` и числовые счётчики `Map<target, number>`. Массивы исходящих путей разделяются с объектами карточек, включая ссылки из заметок вне выбранных папок.\n- **Меньше временных объектов**: MetadataCache отдаёт строковые пути исходящих ссылок и числа задач/обратных ссылок, без массивов объектов `{path}` для `inlinks`/`outlinks` и массивов всех задач.\n- **Меньше повторной работы на 15k+ заметках**: правила папок и исключённых тегов компилируются один раз, а начальная обработка выполняется порциями по 256 заметок.\n\n\nНомер версии показан на странице (бейдж `v2.5.8` в навигации; при `nav: false` — внизу) и по клику открывает это окно. После обновления плагина при первом открытии показывается уведомление «обновлён: vX → vY». Версия записывается в `data.json` (поле `appVersion`).\n\n### v2.5.6 — 2026-12-15\n- **Синхронизация с внешними изменениями vault**: изменения, пришедшие через Syncthing или другой файловый синхронизатор, подхватываются событиями `vault` и `metadataCache`.\n- **Точечное обновление списка**: изменённые заметки пересоздаются из актуального MetadataCache; при создании/удалении/переименовании актуализируется граф ссылок. Полный текст остальных заметок не читается.\n- **Инвалидация кэша анализа по пути**: содержимое и признаки изменённой заметки не переиспользуются после синхронизации; кэш остальных заметок остаётся нетронутым.\n- **Обновление открытых представлений**: активные ленты, фильтры и полнотекстовый поиск обновляются после обработки пачки событий, сохраняя состояние фильтров.\n\n### v2.5.5 — 2026-12-15\n- **Полнотекстовый поиск стал ленивым**: без запроса плагин не читает тела всех заметок. Сначала применяются фильтры по MetadataCache, затем `vault.cachedRead()` читает только заметки-кандидаты.\n- **Убран отдельный кэш полных текстов**: `searchBody` больше не сохраняется в каждом объекте заметки или в компактном индексе. Поиск использует встроенный кэш чтения Obsidian и ограниченную параллельность.\n- **Автоиндексация больше не запускается при открытии**: полный фоновый анализ оставлен отдельной необязательной настройкой `deepScan` для контентных типов и атрибутов.\n- **Поиск отменяется при смене запроса**, а результаты повторно используются при изменении сортировки, раскладки и страницы. Фильтры «Цитаты» и «Со ссылками» запускают отдельный анализ тела только по явному запросу.\n\n### v2.5.4 — 2026-12-15\n- **Индекс переживает повторное открытие вкладки**: кэш анализа общий для экземпляра плагина; новые/изменённые заметки переиндексируются по `mtime`.\n- **Меньше скачков карточек**: после фоновой индексации лента не перестраивается целиком, кроме случая активного текстового поиска.\n- **Меньше нагрузки на старте**: первичный список заметок и обратных ссылок собирается порциями; фоновая индексация стартует в свободное время, ограничена двумя задачами и периодически отдаёт главный поток. Полные результаты анализа ограничены LRU-кэшем.\n\n### v2.5.3 — 2026-11-09\n- **Новый формат имени файла новой заметки: `YYYY-MM-DD hh-mm-ss`** (например `2026-11-09 10-19-25`). Добавлен токен `ss` (секунды); `HH` — то же, что `hh`, `dd` — то же, что `DD`. При обновлении прежние значения по умолчанию (`YYYY-MM-DD-hh-mm`) заменяются на новые; собственные правила не трогаются.\n\n### v2.5.2 — 2026-11-09\n- **«Новая заметка» всегда открывается в обычном редакторе.** При включённом окне просмотра (`popupView`) созданная заметка раньше открывалась в превью; теперь — сразу в редакторе (поведение «в новой вкладке» по-прежнему задаётся опцией открытия).\n\n### v2.5.1 — 2026-10-29\n- **Timeline: два столбца на планшете.** Раньше столбцы подбирались по минимальной ширине карточки (340 px) и после вычета колонки с подписью дня на планшете оставался один. Теперь: ширина блока < 560 px (телефон) — один столбец; от 560 px — два; на ширине < 900 px подпись дня переносится над столбцами и карточкам достаётся вся ширина. Проверяется в `tests/browser/layout_check.py` (360…1440 px).\n\n### v2.5.0 — 2026-10-27\n- **Окно просмотра: «Назад» и «Вперёд» по заметкам текущего представления.** Внизу окна — кнопки и счётчик «3 / 48»; список берётся из ленты/Бенто в том виде, как он показан (фильтры, сортировка, весь список, не только текущая страница) и фиксируется при открытии окна. С клавиатуры — ← и →. Переходы по внутренним ссылкам заметки не меняют список; если открыта заметка не из списка, кнопки неактивны. Кнопка «назад» в шапке окна по-прежнему возвращает по истории внутренних ссылок.\n\n### v2.4.0 — 2026-10-27\n- **Подборки: сортировка.** В шапке раздела — список и кнопка направления. Варианты: «Мой порядок», «По количеству заметок», «По свежести (последняя заметка)», «По активности за 30 дней», «По дате создания подборки», «По названию». Выбор запоминается (`ui.collSort`, `ui.collDir` в `data.json`). Первая плитка после сортировки — «герой» на две колонки.\n- **Конструктор: кнопка «К подборкам»** в шапке — из редактирования подборки (или нового фильтра) можно вернуться к списку, не закрывая плагин.\n- Подборки получили поле `createdAt`: у новых — момент сохранения, у встроенных и сохранённых ранее — момент первого запуска этой версии (с сохранением их порядка).\n\n### v2.3.5 — 2026-10-27\n- **Статистика: разрез по годам — выпадающий список** вместо горизонтальной полосы кнопок, которая не помещалась на экран («Общее» и годы с числом заметок). На мобильном список занимает всю ширину.\n- График «По годам» при большом числе лет подписывает не каждый столбец, а каждый N-й — подписи больше не наезжают друг на друга.\n\n### v2.3.4 — 2026-10-27\n- **Кнопка «назад» на телефоне закрывает окно заметки.** Если в окне открыто несколько заметок (переходы по внутренним ссылкам), «назад» сначала возвращает к предыдущей, на первой — закрывает окно. Окно регистрирует область клавиатуры Obsidian (Escape, как у штатных модальных окон) и слушает `popstate` веб-вью.\n\n### v2.3.3 — 2026-10-27\n- **Статистика: разрез по годам.** Над графиками «Когда вы пишете» и «По дням недели» появился переключатель «Общее / 2026 / 2025 / …». «Общее» — по выбранному периоду, годы — разрез по конкретному году; в подзаголовках указан год. Выбор запоминается на время сессии.\n\n### v2.3.2 — 2026-10-27\n- **Исправлена дата «14 января 1970».** Числовая дата в Unix-секундах (например `1200000000`) читалась как миллисекунды. Теперь числа и строки из 9–10 цифр понимаются как секунды, из 12–13 — как миллисекунды.\n- Любая дата раньше 1980 года считается ошибкой данных: запись берёт дату из имени файла или даты создания, а не уходит в 1970 год. Это работает во всех разделах, не только в статистике.\n\n### v2.3.1 — 2026-10-27\n- **Статистика: исправлена дата 1970.** Заметки без даты (ts = 0) больше не попадают в расчёты: все показатели считаются от первой датированной записи. Их число показано в подзаголовке («без даты, не учтены: N»).\n- **«Самые длинные записи»**: переключатель «Всё время» / «{текущий год}» / «По годам» — в последнем режиме показана самая длинная запись каждого года.\n- **Итоги**: отдельные плитки «заметок за все годы» и «заметок в {год} году»; график «По годам» всегда по всем годам, независимо от выбранного периода.\n\n### v2.3.0 — 2026-10-27\n- **Новый раздел «Статистика»** (`view: stats`): мини-статистика по автору.\n  - Итоги: заметок, активных дней, заметок за активный день, в неделю. Период: всё время / этот год / 12 месяцев.\n  - График «Когда вы пишете» по часам суток (только записи, где указано время) и по дням недели (с понедельника); пик подсвечен.\n  - Рекорды: лучшая и текущая серия дней подряд, самый плодотворный день и месяц, самая долгая пауза. Клик по рекорду открывает ленту на этом дне/месяце.\n  - «Самые длинные записи» — топ-10 по числу слов, клик открывает заметку; график «По годам».\n  - Раздел адаптивен (на мобильном рекорды в два столбца), расчёты — чистые функции в `src/stats/author.js`.\n\n### v2.2.1 — 2026-10-27\n- **Окно просмотра — по центру с затемнением** основного контента (лёгкое размытие); клик по затемнению или Esc закрывает, окно по-прежнему можно перетаскивать и менять его размер.\n- **Скрывать боковую панель при открытии ленты**: Settings → Journal Stream → «Скрывать боковую панель» (не скрывать / левую / правую / обе, ключ `hideSidebar`) и «Возвращать панель при закрытии» (`restoreSidebar`, по умолчанию да). Действует для вкладки с лентой, не для код-блока.\n\n### v2.2.0 — 2026-10-27\n- **Плавающее окно просмотра заметки** (опция «Открывать заметки в плавающем окне» в настройках плагина, кнопка-глаз в шапке ленты, «Плавающее окно просмотра» в «Настройках» на телефоне; параметр блока `popupView: true`, ключ `popupView`). Клик по карточке показывает заметку в режиме чтения в окне по центру поверх затемнённой ленты, а не в редакторе: окно перетаскивается за заголовок, меняет размер за угол, закрывается по Esc или крестиком; на телефоне — нижняя шторка. Кнопка ↗ — открыть в редакторе; **Ctrl/Cmd+клик** по карточке — тоже в редакторе. Внутренние ссылки заметки открываются в этом же окне (кнопка «назад»), клик по тегу применяет фильтр ленты.\n- В этом режиме **ссылки вперёд и назад скрыты**: на карточках и в мини-превью подборок нет счётчика бэклинков, в шапке окна — только дата и теги.\n\n### v2.1.4 — 2026-10-23\n- Новая заметка создаётся **только с атрибутом даты** (`date`): пустое свойство `tags` больше не добавляется.\n\n### v2.1.3 — 2026-10-22\n- **Язык месяца в названиях папок — в настройках**: `newNote.folderLang`, по умолчанию **English** → `notes/2026/2026-10-October/2026-10-22-00-31`; `ru` → `2026-10-Октябрь`. Отдельно — язык месяца в дате заметки (`newNote.dateLang`, по умолчанию `ru`: «16 октября 2026, 18:14»).\n\n### v2.1.2 — 2026-10-22\n- **Дата новой заметки задаётся правилом** (Settings → «Новая заметка» → «Дата в заметке», ключ `newNote.dateRule`). По умолчанию `D MMMM YYYY, hh:mm` → `16 октября 2026, 18:14` (месяц после «D » — в родительном падеже). Токены: `YYYY`, `MM`, `MMMM`, `DD`, `D`, `hh`, `mm`. Пример пути и даты показывается в настройках.\n- **Контраст градиентных кнопок**: подпись на заливке всегда берёт `--sf-primary-on` (стили темы Obsidian больше не делают её бледной); заливка в светлой теме темнее — белый текст читается.\n\n### v2.1.1 — 2026-10-22\n- **Установка из двух файлов**: `main.js` теперь собирается (`node tools/build.js`) в самодостаточный файл — модули, CSS и README внутри; достаточно `manifest.json` + `main.js`. Исправляет `ENOENT`/«не найдена папка src/» при неполном копировании. Папки `src/`, `css/` остаются исходниками; `css/90-custom.css` рядом с `main.js` по-прежнему подхватывается.\n- Загрузчик модулей встроен в `main.js` (`tools/main.template.js`); `src/core` удалён.\n\n### v2.1.0 — 2026-10-22\n- **Кнопка «Новая заметка»** в шапке (на телефоне — «＋» рядом с «Настройками») и команда палитры. Создаёт заметку с frontmatter (`date: \"16 октября 2026, 18:14\"` — формат задаётся правилом; **других свойств и тегов нет**) и открывает её; существующий файл не затирается (добавляется суффикс `-2`).\n- **Куда складывать** — Settings → Journal Stream → «Новая заметка»: в корень vault; в папку; по правилу, например `%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD hh-mm-ss` (`%%FOLDER_NAME` — папка из настроек; токены YYYY, MM, MMMM — месяц словом, DD, hh, mm, ss — секунды). Под полями показан пример получающегося пути.\n- Выравнивание по вертикали: кнопки справа от поиска стоят на одной линии с полем поиска, правая группа шапки — по верхней строке вкладок.\n\n### v2.0.0 — 2026-10-21\n**Виджет Dataview превращён в плагин Obsidian** (установка «скопировал — вставил», без сборщика: `main.js` + `src/*`).\n- **Без Dataview.** Заметки читаются из `metadataCache` (frontmatter, теги, ссылки, задачи, `resolvedLinks` для обратных ссылок) — список пересобирается при изменениях vault.\n- **Отдельная вкладка** «Journal Stream» (ribbon-иконка и команда «Открыть ленту»); состояние и прокрутка сохраняются при переходе в заметку и возврате.\n- **Code-блок** ```` ```journal-stream ```` для встраивания в заметки: `view`, `tags`, `exclude`, `period`, `search`, `layout`, `theme`, `nav`, `fullWidth`…\n- **Вкладка настроек** в Obsidian: папки-источники, исключения, поля даты, цвета/теги, колонки, ширины, индексация, сброс. Применяется сразу.\n- **Команды**: открыть ленту, по одному разделу (Обзор / Лента / Бенто / Подборки / Конструктор), вставить блок, перечитать хранилище.\n- **Данные — `data.json`** плагина (`loadData/saveData`); удалите файл или нажмите «Сбросить» в настройках — всё вернётся к умолчаниям.\n- Окно **«История версий»** по клику на бейдж версии (берётся из этого README).\n- Корректное освобождение ресурсов при закрытии вкладки/блока (слушатели, таймеры, кнопка «Наверх»).\n- Тесты адаптированы под API плагина (+ новые для вкладки, code-блока, настроек, чтения из metadataCache).\n- **Миграция с виджета 1.x**: `data/social_feed.json` не импортируется автоматически — перенесите настройки в окно настроек плагина (подборки можно скопировать в `data.json`, раздел `presets`), старую папку `scripts/social_feed` и dataviewjs-блоки можно удалить.\n\n### v1.6.0 — 2026-10-19\nМобильный интерфейс в один экран.\n- **Лента и Бенто на телефоне** — только разделы, кнопка «Фильтры (N)» и краткая сводка применённых условий. Все фильтры (поиск, даты, режим, подборки, теги, атрибуты, условия, порядок и вид) — в **модальном окне**; фильтры применяются сразу, «Показать N» закрывает окно.\n- **Разделы потоком**: кнопки переносятся на новую строку (без прокрутки); служебные переключатели (вид, тема, вкладка, ширина, версия) вынесены в окно **«Настройки»** (⚙). Короткая подпись конструктора — «Конструктор» (не путается с кнопкой «Фильтры»).\n- **Нет горизонтальной прокрутки** на телефоне и планшете: карта активности — 26 недель на телефоне, ячейки тянутся по ширине; DQL переносится по строкам; длинные теги и названия сжимаются; вкладки переносятся. Исправлена установка CSS-переменных через `style` в `h()`.\n- **Проверка раскладки в реальном браузере** (`tests/browser/layout_check.py`, Playwright/Chromium): 8 ширин × все экраны × обе темы + стресс-данные + окна «Фильтры» и «Настройки».\n- README: скриншоты `img/desktop.png` и `img/mobile.png` в начале.\n\n### v1.5.0 — 2026-10-18\n- **Теги — «подкладки» наборов**: Топ · Случайные (повторный клик перемешивает) · За год · Этот день (теги заметок, написанных в этот день в прошлые годы). Выбранные теги всегда остаются первыми.\n- **Порядок по времени** в ленте и бенто: кнопка «Новые ↓ / Старые ↑» в шапке (по умолчанию — сначала новые).\n- **Фильтры**: остались только атрибуты, ряд «Тип» убран (он дублировал атрибуты); клик по типу в диаграмме обзора и стандартные подборки теперь ставят атрибут. Подпись «FORMULA» убрана.\n- **Панель фильтров** компактнее: переключатели «Условия» и «Свернуть/Развернуть» — только иконки (на телефоне — кнопка «Фильтры (N)»). Защита от горизонтальной прокрутки на планшете (`overflow-x: clip`, перенос диапазона дат, сжимаемые элементы шапки).\n- «В этот день» — без даты в названии кнопки.\n- **Тема**: кнопка темы — только иконка (без подсказки и подписи); при переключении темы Obsidian выбор темы в виджете сбрасывается на «auto» (глобальная тема).\n- **Фон**: у самого виджета нет цвета фона — виден фон заметки Obsidian (вернуть: `.sf-root { --sf-root-bg: var(--sf-canvas); }` в `css/90-custom.css`).\n\n### v1.4.0 — 2026-10-17\n- **Фильтр дат «от» и «до»** рядом со строкой поиска (в шапке ленты/бенто и в панели конструктора). Текст, «от» и «до» — три независимых параметра: изменение любого сразу применяет фильтр; границы включительно; каждая дата снимается крестиком в формуле. Поддержан в DQL и в сохраняемых подборках (`dateFrom`, `dateTo`).\n- **Кнопка «Наверх»** (исправление): теперь `position: fixed` в `<body>` с положением по прокручиваемой области заметки — раньше `sticky` не срабатывал, если у родителя есть `overflow`. Появляется после 400px прокрутки; при перерисовке блока и уходе со страницы не плодится и убирается.\n- **Картинки** (исправление): centerCrop — рамка фиксированных пропорций 16:10, картинка заполняет её и обрезается по центру; при наведении ничего не меняется (убраны масштаб, фильтр и зависимость от естественного размера).\n\n### v1.3.0 — 2026-10-17\n- **Верхние кнопки** (вкладки разделов, кнопки справа, «Подборки», раскладки, главная кнопка) — скруглённые «пилюли» в цвет акцента с градиентом: неактивные — мягкий градиент, активная — полная заливка. Все кнопки на месте и на телефоне (кнопку ширины больше не прячем).\n- **Мобильный / десктопный вид вручную**: кнопки 📱 и 🖥 в навигации. «Мобильный» — как на телефоне даже на компьютере (узкая рамка, один столбец, свёрнутые фильтры); «десктопный» — колонки по `columns` даже на телефоне (блок не уже 760px). Повторный клик возвращает автоопределение; выбор запоминается (`ui.viewMode`).\n- **Прокрутка при возврате** (исправление): контейнер прокрутки определяется надёжно — по событиям прокрутки, подсказке из прошлого сеанса и известным контейнерам Obsidian; «ложные» обёртки с `overflow:auto` больше не дают `scrollTop = 0` при клике по карточке. Позиция удерживается 3 с после восстановления. `debug: true` в настройках пишет ход восстановления в консоль.\n\n### v1.2.0 — 2026-10-17\n- **Обзор по макету**: «Пульс месяца» — 4 карточки с графиком накопления, стриком по 7 дням, плотностью связей и разбивкой медиа + трендовые теги; годовой срез с картой активности и диаграммой типов. Плитки «Пространства» убраны.\n- **Карта активности** получила подписи месяцев и дней недели, легенду с диапазонами, пояснение «что такое квадраты» и сводку (всего, активных дней, рекорд).\n- **Случайные озарения**: число карточек выбирается (3 / 6 / 9 / 12, `insightsCount`, `insightsOptions`), запоминается; карточки раскладываются как в ленте.\n- **Карточки**: градиентная заливка как в подборках (оттенок зависит от типа), кнопка «Читать далее» убрана — вся карточка кликабельна.\n- **Навигация**: бренд-чип «Journal Stream» убран; вкладки растянуты на всю ширину шапки (на телефоне и планшете — отдельной строкой, у «Фильтры · DQL» короткая подпись), справа — версия и переключатели.\n- **Шиммеры загрузки** вместо пустого места: стартовая заглушка до загрузки модулей, затем «скелет» ленты, пока строится экран и раскладываются карточки.\n- **Поиск**: строка «по названию или тексту» в панели фильтров конструктора; ленивое чтение тел через `cachedRead()`, без отдельного кэша полнотекстовых данных; ё=е, устойчивость к нечитаемым заметкам.\n- **Прокрутка при возврате** (исправление): позиция читается до перерисовки, пока идёт восстановление новые значения не сохраняются, высота виджета резервируется, восстановление «удерживается» 1.5 с; прокрутка не прыгает вверх при «Показать ещё» и смене фильтров.\n\n### v1.1.0 — 2026-10-17\nОптимизация под телефон (один столбец).\n- Адаптивность по ширине самого блока (а не окна): `is-compact` < 900px, `is-mobile` < `singleColumnBelow` (560px) — работает и в узкой боковой панели.\n- Один столбец: Masonry, Bento, Подборки; Timeline без левой колонки — дата заголовком над карточками; зазоры 14px.\n- Навигация в две строки (бренд и переключатели · вкладки с прокруткой), заголовок, поиск на всю ширину, ниже — «Подборки», раскладка, обновление (раскладки — иконками).\n- Быстрые режимы — одна прокручиваемая строка (дата в «В этот день» скрыта); панель фильтров по умолчанию свёрнута до кнопки «Фильтры (N)» с числом активных условий (`collapsed: null` = авто).\n- Крупные цели касания (38–44px), поля 16px (iOS не масштабирует страницу), меню «Подборки» и подсказки тегов — на всю ширину, действия конструктора — сеткой 2×N, обзор: метрики по две в ряд, тепловая карта открывается на свежих неделях.\n- Новые настройки: `pageSizeMobile` (12 карточек за раз), `singleColumnBelow` (560).\n\n### v1.0.0 — 2026-10-17\nПервая версионированная сборка.\n- Введено версионирование: единый источник версии `app/version.js`, бейдж версии на странице со ссылкой на эту историю, уведомление после обновления, версия в файле данных.\n- Без изменений поведения относительно 0.5.0.\n\n### v0.5.0\n- Оформление по `dashboard.html`: тональные слои без рамок, карточки 1rem, hover «на ступень светлее», pill-фильтры, моно-чипы; переключатель темы в навигации.\n- Общий движок плиток для Masonry, Bento и «Подборок»: порядок слева направо, потом сверху вниз; первая подборка — «герой» на 2 колонки.\n- Клик по карточке открывает заметку; тег (чип и `#тег` в тексте) применяется на странице; опция открытия в новой вкладке.\n- Страница на всю ширину по умолчанию, при открытии заметки по карточке ширина снимается.\n- Дата и время как в заметках («1 октября 2024, 16:12»), русские форматы дат, `time`/`timeFallback`.\n- Восстановление прокрутки при возврате на страницу (фиксация при клике, игнор сбросов Obsidian).\n- Автодополнение тегов и кнопка «+» (мобильный Enter/«Готово»); кнопка «Наверх».\n- Формула показывает все условия фильтра; пустое состояние объясняет, что применено.\n\n### v0.4.0\n- Единый рабочий файл данных `data/social_feed.json` (настройки, подборки, избранное, UI-предпочтения; удалить — сброс).\n- Состояние сохраняется при возврате в заметку; вход в раздел всегда с дефолта; новый конструктор при каждом входе.\n- Строка поиска с мгновенными результатами и проверкой текста по запросу; меню «Подборки»; сохранение/удаление подборок (с подтверждением); панель действий конструктора.\n- Колонки `columns.min/max` и `minCardWidth`; режим Flow удалён (остался Timeline: по две карточки в ряд).\n- Пульс месяца: «Добавлено фото/видео»; цитаты мельче; подсветка карточки при наведении.\n\n### v0.3.0\n- Дата в карточках в формате заметок; Timeline ограничен по ширине; картинки не «прыгают» при наведении.\n\n### v0.2.0\n- Папка по умолчанию `notes`; режим «на всю ширину» (кнопка ⤢, параметр `fullWidth`, `cssclasses: sf-page-full`).\n\n### v0.1.0\n- Первая сборка: экраны Обзор / Лента / Бенто / Подборки / Студия, типы карточек, фильтры и генератор DQL, смарт-подборки, README и тесты.\n\n> Записи 0.1–0.5 восстановлены задним числом по порядку доработок; даты у них не указаны.\n\n## Версионирование\n\nСхема `MAJOR.MINOR.PATCH`: **PATCH** — исправления без новых возможностей; **MINOR** — новые возможности и изменения оформления, совместимые с имеющимся `data.json`; **MAJOR** — несовместимые изменения (формат `data.json`, параметры code-блока). Как выпустить версию:\n1. Поднять `VERSION` и `RELEASED` в `src/app/version.js` и `version` в `manifest.json`; после любых правок `src/`, `css/` или README — **`node tools/build.js`** (тест проверяет, что `main.js` актуален).\n2. Добавить в этот README раздел `### vX.Y.Z — дата` вверху «Истории версий» и обновить строку версии под заголовком.\n3. Запустить `node tests/run.js` — тест проверит совпадение версий в коде и `manifest.json` и наличие записи в README.\nЕсли меняется формат `data.json` — увеличить `version` в `services/db.js` и добавить миграцию там же.\n\n## Тесты\n\nЗапускаются из папки проекта (в Obsidian не загружаются).\n\n```bash\nnode tests/run.js                                    # юнит- и сценарные тесты на заглушке DOM\npython3 tests/browser/layout_check.py                # раскладка в реальном Chromium (нужен playwright)\npython3 tests/browser/layout_check.py --shots        # + скриншоты img/desktop.png и img/mobile.png\n```\n\n**Node-тесты** прогоняют чистые модули, экраны и сценарии (поиск, сессия и сброс, меню подборок, сохранение/удаление, `data.json`) и слой плагина: чтение заметок из фиктивного `metadataCache`, регистрацию вида/блока/команд/настроек, открытие и закрытие вкладки, code-блок с параметрами, вкладку настроек и сброс. Копия папки плагина кладётся во временный vault — ваш `data.json` не затрагивается.\n**Браузерная проверка** открывает страницу-имитацию Obsidian (`tests/browser/harness.html`: настоящие модули и CSS плагина, фиктивные `app`/`plugin`/`obsidian`, ~50 заметок разных типов) на ширинах 360–1440px по всем экранам, раскладкам и обеим темам, со «стресс-данными» (очень длинные названия и теги) и проверяет, что **нет горизонтальной прокрутки**; на телефоне дополнительно открываются окна «Фильтры» и «Настройки».\nТесты **не заменяют** проверку в самом Obsidian.\n\n## Ограничения и диагностика\n\n* Тесты работают на заглушках Obsidian API; запуск в настоящем Obsidian не проверялся. Если плагин не стартует — сначала проверьте, что в папке плагина рядом с `main.js` лежит папка `src/` (иначе в уведомлении будет об этом сказано); затем откройте консоль (Ctrl+Shift+I) и найдите `[journal-stream]`; в интерфейсе появится уведомление об ошибке запуска.\n* Модули выполняются через встроенный загрузчик (в `main.js` они лежат как функции; при запуске из шаблона — читаются из `src/` через `new Function`): так работает «скопировал — вставил», но такой плагин не пройдёт проверку каталога сообщества Obsidian — он рассчитан на личное использование.\n* Рендер markdown в карточках — `MarkdownRenderer` Obsidian; при сбое показывается сырой текст (`[journal-stream] markdown fallback` в консоли).\n* Медиа ищутся через `metadataCache` (по имени файла, как вики-ссылки); если файла нет — карточка покажет «файл не найден».\n* Не реализовано из макетов: Canvas View как раскладка ленты, быстрый захват мысли (⌥N), 3D-граф, пакетная AI-транскрибация.\n* Раскладки Masonry/Bento/Подборки измеряют высоту карточек в браузере и пересчитываются при изменении размеров; если плитка «съехала», нажмите ⟳.\n* Восстановление прокрутки делается повторными попытками, пока карточки дорисовываются; если вы начали прокручивать сами, попытки прекращаются. Включите `debug` в `data.json`/настройках, чтобы увидеть ход в консоли.\n* Если подборка («В этот день» и др.) показывает пустую ленту при ненулевом счётчике — посмотрите формулу над лентой: в ней отображаются **все** применённые условия с кнопкой ✕.\n* Миграция с виджета 1.x: см. заметку в v2.0.0.\n",
 };
 // main.js (шаблон; рабочий main.js собирает tools/build.js) — точка входа плагина Obsidian «Journal Stream». Тонкая обёртка: вся логика лежит в src/* и подключается
 // мини-загрузчиком (ниже) прямо из папки плагина — сборщик не нужен ("скопировал — вставил").

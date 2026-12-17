@@ -10,7 +10,9 @@ const insights = require("ui/overview/insights");
 module.exports = {
   id: "overview", title: "Обзор", icon: "grid",
   async render(ctx, el) {
-    const posts = ctx.repo.collect(), now = Date.now(), byDay = countByDay(posts);
+    const posts = await ctx.repo.collectAsync();
+    if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
+    const now = Date.now(), byDay = countByDay(posts);
     const links = posts.reduce((s, p) => s + p.links, 0);
     const ins = insights(ctx, posts);
     el.append(

@@ -13,7 +13,9 @@ const { SORTS, sortDef, presetStats, sortPresets } = require("lib/preset-sort");
 module.exports = {
   id: "collections", title: "Подборки", icon: "star",
   async render(ctx, el) {
-    const posts = ctx.repo.collect(), list = ctx.presets.list(), ui = () => ctx.db.data.ui || {};
+    const posts = await ctx.repo.collectAsync();
+    if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
+    const list = ctx.presets.list(), ui = () => ctx.db.data.ui || {};
     let sortId = SORTS.some((x) => x.id === ui().collSort) ? ui().collSort : "manual", dir = ui().collDir === "desc" || ui().collDir === "asc" ? ui().collDir : sortDef(sortId).def;
     // показатели считаем один раз; сортировка меняет только порядок плиток
     const env = { config: ctx.config, flags: ctx.flags }, seed = 1;

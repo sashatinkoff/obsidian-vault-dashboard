@@ -15,7 +15,7 @@ module.exports = function longest(ctx, posts, { top = 10, now = Date.now() } = {
   const el = h("div", { class: "sf-card-block sf-longest" },
     h("div", { class: "sf-block__head" }, h("div", null, h("h3", { class: "sf-block__title" }, "Самые длинные записи"), sub), tabs), list);
 
-  const wordsOf = (p) => p.words || 0, sizeLine = (p) => `${fmtDateTime(p.ts, p.hasTime)} · ${fmtNum(p.words)} ${plural(p.words, ["слово", "слова", "слов"])} · ${p.feats ? p.feats.readMin : Math.max(1, Math.round(p.words / 200))} мин`;
+  const wordsOf = (p) => p.words || 0, sizeLine = (p) => `${fmtDateTime(p.ts, p.hasTime)} · ${fmtNum(p.words)} ${plural(p.words, ["слово", "слова", "слов"])} · ${p.readMin || (p.feats && p.feats.readMin) || Math.max(1, Math.round(p.words / 200))} мин`;
   const row = (p, label, max) => h("li", { class: "sf-longest__row" },
     h("button", { type: "button", class: "sf-longest__btn", onClick: (e) => ctx.openNote(p.path, e) },
       h("span", { class: ["sf-longest__n", label.length > 2 && "is-year"] }, label),
@@ -37,7 +37,7 @@ module.exports = function longest(ctx, posts, { top = 10, now = Date.now() } = {
     clear(list);
     if (!cand.length) { list.append(h("li", { class: "sf-muted" }, "Пока нечего показать.")); return; }
     list.append(...cand.slice(0, top).map(() => h("li", { class: "sf-longest__row sf-longest__row--skel" }, h("i"))));
-    await ctx.content.preload(cand);
+    await ctx.content.preload(cand, null, ctx.config);
     if (dead || my !== token) return;
     clear(list);
     if (mode === "years") {

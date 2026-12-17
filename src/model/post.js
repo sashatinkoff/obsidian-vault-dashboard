@@ -35,7 +35,12 @@ function createPost(page, config) {
   if (ts == null) { const c = toMs(F.cday), c2 = toMs(F.ctime); ts = plausible(c) ? c : plausible(c2) ? c2 : 0; }
 
   const tags = [...new Set(toArray(F.tags).map(normTag).filter(Boolean))];
-  const outPaths = toArray(F.outlinks).map((l) => String((l && l.path) || "")).filter(Boolean);
+  const sourceOutlinks = toArray(F.outlinks);
+  // Если пути уже нормализованы репозиторием, сохраняем тот же массив (без второй копии).
+  const outPaths = !sourceOutlinks.length || typeof sourceOutlinks[0] === "string"
+    ? sourceOutlinks
+    : sourceOutlinks.map((l) => String((l && l.path) || "")).filter(Boolean);
+  const backlinkCount = F.inlinkCount != null ? Math.max(0, Number(F.inlinkCount) || 0) : toArray(F.inlinks).length;
   const kinds = outPaths.map(kindOf).filter(Boolean);
   const mediaKinds = new Set(kinds);
   const mediaCounts = { image: 0, video: 0, audio: 0 };
@@ -49,15 +54,17 @@ function createPost(page, config) {
     hasOwnTitle: !!explicitTitle || !/^\d{4}-\d{2}-\d{2}/.test(F.name),
     ts, hasTime: timed, tags,
     source: matchSource(F.path, config.sources),
-    backlinks: toArray(F.inlinks).length,
+    backlinks: backlinkCount,
     links: outPaths.length,
+    // Нужны для точечного изменения backlink-счётчиков без построения глобального графа Set-ов.
+    outlinkPaths: outPaths,
     size: F.size || 0,
     mtime: toMs(F.mtime) || 0,
     mediaKinds, mediaCounts,
     typeHint: type,
     favoriteMeta: pageField(page, [config.favoriteField]) === true || tags.some((t) => (config.favoriteTags || []).includes(t)),
     cover: pageField(page, ["cover", "image", "обложка"]) || null,
-    tasksTotal: toArray(F.tasks).length,
+    tasksTotal: F.taskCount != null ? Math.max(0, Number(F.taskCount) || 0) : toArray(F.tasks).length,
     attrs: new Set(),
     search: norm(String(explicitTitle || "") + " " + F.name + " " + tags.join(" ")),
     feats: null, // заполняется после чтения тела (services/content)
@@ -88,7 +95,6 @@ function refreshAttrs(post, config) {
 function enrichPost(post, feats, config) {
   post.feats = feats;
   post.words = feats.words;
-  post.searchBody = norm(feats.body); // весь текст заметки (без frontmatter), а не только превью
   refreshAttrs(post, config);
   return post;
 }

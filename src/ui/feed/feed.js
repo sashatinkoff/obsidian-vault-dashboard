@@ -16,6 +16,12 @@ module.exports = function feed(ctx, { posts, layout, page }) {
 
   if (!posts.length) {
     const st = ctx.store.get(), act = [];
+    const searchState = ctx.searchStatus && ctx.searchStatus.state;
+    if (String((st.filter && st.filter.text) || "").trim() && searchState && searchState.running && searchState.phase === "search") {
+      const progress = searchState.total ? `Проверено ${searchState.completed || 0} из ${searchState.total} заметок` : "Проверяем заметки";
+      wrap.append(empty({ title: "Ищем совпадения…", hint: progress }));
+      return wrap;
+    }
     if (st.quick !== "all") act.push("режим «" + ({ today: "В этот день", random: "Рандомные", favorites: "Избранное" }[st.quick] || st.quick) + "»");
     act.push(...toTokens(st.filter).filter((t) => t.t !== "paren" && t.t !== "op").map((t) => t.v));
     wrap.append(empty({ title: "Ничего не найдено", hint: act.length ? "Сейчас применено: " + act.join(" · ") : "В выбранных источниках нет заметок.", action: h("button", { type: "button", class: "sf-btn", onClick: () => ctx.actions.resetFilter() }, "Сбросить фильтры") }));

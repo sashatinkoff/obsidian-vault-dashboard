@@ -26,7 +26,7 @@ module.exports = function presetCard(ctx, preset, posts, { hero = false } = {}) 
     const preview = list.slice(0, expanded ? 8 : 3);
     const rows = preview.map((p) => {
       const r = richLink(ctx, p);
-      ctx.content.load(p).then((feats) => feats && r.setExcerpt(snippet(feats.text, 170))).catch(() => {});
+      ctx.content.load(p, ctx.config).then((feats) => feats && r.setExcerpt(snippet(feats.text, 170))).catch(() => {});
       return r;
     });
     el.append(

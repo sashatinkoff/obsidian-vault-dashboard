@@ -34,7 +34,11 @@ async function createCore(plugin) {
       if (nn.rule === "%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD-hh-mm") { nn.rule = "%%FOLDER_NAME/YYYY/YYYY-MM-MMMM/YYYY-MM-DD hh-mm-ss"; ch = true; }
       if (ch) db.save(); } }
   await loadCss(storage);
-  return { plugin, app: plugin.app, storage, db, instances: new Set(), defaults: DEFAULTS };
+  // Общие кэши на время жизни плагина: отдельные вкладки и code-блоки
+  // переиспользуют список MetadataCache и уже вычисленные признаки анализа.
+  const content = createContent({ app: plugin.app, config: db.data.settings });
+  const repo = createPostsRepo({ app: plugin.app, config: db.data.settings });
+  return { plugin, app: plugin.app, storage, db, content, repo, instances: new Set(), defaults: DEFAULTS };
 }
 
 // opts: { container, input, sourcePath, component, boot }
@@ -55,8 +59,8 @@ async function mount(core, { container, input = {}, sourcePath = "", component =
   ctx.presets = createPresets({ db });
   ctx.md = createMarkdown({ app, component });
   ctx.media = createMedia(app);
-  ctx.content = createContent({ app, config });
-  ctx.repo = createPostsRepo({ app, config });
+  ctx.content = core.content;
+  ctx.repo = core.repo;
   const popup = createNotePopup(ctx);
   ctx.openPreview = (link, source) => popup.open(link, source);
   ctx.closePreview = popup.close;
@@ -72,8 +76,19 @@ async function mount(core, { container, input = {}, sourcePath = "", component =
 
   const inst = {
     ctx,
-    // Изменились заметки vault: следующий рендер перечитает список (без лишней работы на каждое событие)
+    // Принудительный полный сброс списка (например, после изменения настроек).
     markDirty() { ctx.repo.markDirty(); },
+    // Мягкое обновление активного экрана после внешней синхронизации: repo уже применил изменения.
+    refresh() {
+      if (ctx.destroyed) return;
+      if (typeof ctx.reload !== "function") { ctx.repo.markDirty(); return; }
+      const scroller = ctx.scroll.scroller();
+      const scrollTop = scroller ? scroller.scrollTop : ((ctx.session.get() || {}).scroll || 0);
+      const rerender = ctx.reload();
+      // Синхронизация не должна выбрасывать пользователя из середины ленты.
+      if (scrollTop > 0) return Promise.resolve(rerender).then(() => ctx.scroll.restore(scrollTop));
+      return rerender;
+    },
     destroy() {
       if (ctx.destroyed) return;
       ctx.destroyed = true;

@@ -11,7 +11,8 @@ const livePreview = require("ui/studio/live-preview");
 module.exports = {
   id: "studio", title: "Фильтры · DQL", short: "Конструктор", icon: "code",
   async render(ctx, el) {
-    const posts = ctx.repo.collect();
+    const posts = await ctx.repo.collectAsync();
+    if (!posts || (ctx.isRenderCurrent && !ctx.isRenderCurrent())) return () => {};
     let draft = ctx.store.get().draft;
     if (!draft) { draft = ctx.actions.newDraft(); ctx.store.set({ draft }); }
 

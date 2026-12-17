@@ -14,6 +14,6 @@ module.exports = function cardFooter(ctx, post) {
     h("div", { class: "sf-card__tags" }, tags.map((t) => chip({ text: "#" + t, active: active.has(t), onClick: () => ctx.actions.tagClick(t), title: "Фильтр по тегу на этой странице" })), post.tags.length > 6 && h("span", { class: "sf-card__tagmore" }, `+${post.tags.length - 6}`)),
     h("div", { class: "sf-card__stats" },
       bl > 0 && h("span", { class: "sf-card__backlinks", title: "Входящие ссылки" }, icon("back", { size: 12 }), `${bl} ${plural(bl, ["бэклинк", "бэклинка", "бэклинков"])}`),
-      post.feats && h("span", { class: "sf-card__read" }, `${post.feats.readMin} мин`),
+      post.readMin && h("span", { class: "sf-card__read" }, `${post.readMin} мин`),
       iconButton({ name: "arrowUpRight", title: "Открыть заметку", onClick: (e) => ctx.openNote(post.path, e) })));
 };

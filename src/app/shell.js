@@ -80,17 +80,23 @@ async function mountShell(ctx, container) {
     if (dispose) { try { dispose(); } catch (e) {} dispose = null; }
     clear(region);
     const view = views.get(store.get().view);
+    ctx.isRenderCurrent = () => my === token && !ctx.destroyed;
     root.dataset.sfView = view.id;
     // Пока экран строится — шиммеры карточек; стартовую заглушку из view.js убираем, как только появились эти
-    region.append(skeletonGrid(ctx, { count: 6 }));
+    const loading = skeletonGrid(ctx, { count: 6 });
+    loading.classList.add("sf-loading-grid");
+    region.append(loading);
     if (ctx.boot && ctx.boot.remove) { ctx.boot.remove(); ctx.boot = null; }
-    await new Promise((r) => setTimeout(r, 0)); // отдать кадр браузеру, чтобы шиммеры успели отрисоваться до тяжёлой работы
+    await new Promise((r) => setTimeout(r, 0)); // дать браузеру показать заглушки до начала подготовки данных
     if (my !== token || ctx.destroyed) return;
-    clear(region);
     try {
+      // Не очищаем region: view.render может ждать collectAsync() 1–2 секунды.
+      // Заглушки остаются видимыми до фактической готовности экрана, затем удаляются в том же кадре.
       const d = await view.render(ctx, region);
       if (my === token) dispose = d; else if (d) d();
+      loading.remove();
     } catch (e) {
+      loading.remove();
       console.error(e);
       region.append(h("pre", { class: "sf-error" }, `[journal-stream] ошибка экрана «${view.id}»:\n${e && e.stack ? e.stack : e}`));
     }

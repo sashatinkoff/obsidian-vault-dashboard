@@ -22,9 +22,22 @@ const NOTES = [
 const { buildVault } = require("./fake-app");
 const { makeObsidian } = require("./fake-obsidian");
 
+function makeEmitter() {
+  const listeners = new Map();
+  return {
+    on(name, callback) {
+      if (!listeners.has(name)) listeners.set(name, new Set());
+      listeners.get(name).add(callback);
+      return { name, callback, off: () => listeners.get(name)?.delete(callback) };
+    },
+    emit(name, ...args) { for (const callback of [...(listeners.get(name) || [])]) callback(...args); },
+  };
+}
+
 function makeApp(vaultRoot) {
   const abs = (p) => path.join(vaultRoot, p);
   const v = buildVault(NOTES, { now });
+  const vaultEvents = makeEmitter(), metadataEvents = makeEmitter();
   const opened = [], created = new Set(), createdFiles = {};
   const app = {
     opened, createdFiles, scopes: [],
@@ -42,9 +55,10 @@ function makeApp(vaultRoot) {
       },
       getMarkdownFiles: v.getMarkdownFiles, getAbstractFileByPath: (p) => v.getAbstractFileByPath(p) || (created.has(p) ? { path: p } : null),
       createFolder: async (p) => { created.add(p); }, create: async (p, d) => { created.add(p); createdFiles[p] = d; return { path: p }; }, cachedRead: v.cachedRead, getResourcePath: v.getResourcePath,
-      on: () => ({}),
+      on: (name, callback) => vaultEvents.on(name, callback),
+      __emit: (name, ...args) => vaultEvents.emit(name, ...args),
     },
-    metadataCache: { ...v.metadataCache, on: () => ({}) },
+    metadataCache: { ...v.metadataCache, on: (name, callback) => metadataEvents.on(name, callback), __emit: (name, ...args) => metadataEvents.emit(name, ...args) },
     workspace: { leftSplit: { collapsed: false, collapse() { this.collapsed = true; }, expand() { this.collapsed = false; } }, rightSplit: { collapsed: false, collapse() { this.collapsed = true; }, expand() { this.collapsed = false; } }, openLinkText: (p, _s, nt) => opened.push([p, nt]), getLeavesOfType: () => [], revealLeaf: () => {}, getLeaf: () => ({ setViewState: async () => {} }) },
   };
   app.keymap._a = app;

@@ -17,7 +17,7 @@ module.exports = function createNotePopup(ctx) {
     const { app } = ctx;
     return app.vault.getAbstractFileByPath(linktext) || (app.metadataCache.getFirstLinkpathDest && app.metadataCache.getFirstLinkpathDest(String(linktext).split("#")[0], source || "")) || null;
   };
-  const postOf = (path) => (ctx.repo.collect().find((p) => p.path === path) || null);
+  const postOf = (path) => ctx.repo.find(path);
 
   function close() {
     if (!win) return;

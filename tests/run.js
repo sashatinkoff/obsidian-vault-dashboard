@@ -2,7 +2,7 @@
 // Загружает модули тем же загрузчиком, что и Obsidian, и прогоняет юнит- и дымовые тесты.
 const fs = require("fs"), os = require("os"), path = require("path"), assert = require("assert");
 const { install } = require("./fake-dom");
-const { makeApp, makePlugin, makeObsidian } = require("./fixtures");
+const { NOTES, makeApp, makePlugin, makeObsidian } = require("./fixtures");
 
 const SRC = path.resolve(__dirname, "..");
 const VAULT = fs.mkdtempSync(path.join(os.tmpdir(), "sf-vault-"));
@@ -583,19 +583,116 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     await wait(30);
     assert.strictEqual(container.byClass("sf-boot").length, 0, "стартовая заглушка удалена");
   });
-  await test("поиск: находит по тексту заметки (после индексации), ё=е, устойчив к нечитаемой заметке", async () => {
+  await test("полнотекстовый поиск ленивый: метаданные без чтения, тело по запросу, без копии текста в RAM", async () => {
+    const cfg = R("services/config").DEFAULTS;
+    const content = R("services/content")({ app, config: cfg });
+    const posts = R("services/posts")({ app, config: cfg }).collect();
+    const note = posts.find((p) => p.path.endsWith("/a.md"));
+    const originalRead = app.vault.cachedRead;
+    let reads = 0;
+    app.vault.cachedRead = async (file) => { reads++; return originalRead(file); };
+
+    const byTag = await content.search([note], "мысли");
+    assert.ok(byTag.matches.has(note.path), "находит слово в тегах без чтения тела");
+    assert.strictEqual(reads, 0, "поиск по уже известным метаданным не читает файл");
+
+    const byBody = await content.search([note], "атомарн");
+    assert.ok(byBody.matches.has(note.path), "находит слово только в теле заметки");
+    assert.strictEqual(reads, 1, "тело читается только для кандидата, которому оно нужно");
+    assert.strictEqual(content.cacheStats().summaries, 0, "поиск не сохраняет отдельный индекс текста");
+    assert.strictEqual(content.cacheStats().features, 0, "поиск не запускает полный анализ и не наполняет LRU");
+    assert.ok(posts.every((p) => !Object.prototype.hasOwnProperty.call(p, "searchBody")), "полные тексты не прикрепляются к постам");
+
+    const mixed = await content.search([note], "мысли атомарн");
+    assert.ok(mixed.matches.has(note.path), "слова запроса могут находиться в метаданных и теле одновременно");
+    assert.strictEqual(reads, 2, "поиск не создаёт собственный постоянный кэш тела");
+    app.vault.cachedRead = originalRead;
+  });
+
+  await test("полнотекстовый поиск: прогрессивно публикует совпадения и не теряет ё/регистр", async () => {
+    const cfg = R("services/config").DEFAULTS;
+    const content = R("services/content")({ app, config: cfg });
+    const posts = R("services/posts")({ app, config: cfg }).collect();
+    const note = posts.find((p) => p.path.endsWith("/a.md"));
+    const repeated = Array.from({ length: 32 }, () => ({ ...note, search: "" }));
+    const originalRead = app.vault.cachedRead;
+    app.vault.cachedRead = async () => "В тексте есть ЁЖИК и слово атомарность";
+    const reports = [];
+    const result = await content.search(repeated, "ёжик", () => false, (done, total, failed, matches) => {
+      reports.push({ done, total, failed, matches: new Set(matches || []) });
+    });
+    assert.ok(result.matches.has(note.path), "ё в запросе находит Ё в теле без lowerCase-копии текста");
+    assert.ok(reports.length >= 2, "прогресс публикуется до завершения прохода");
+    assert.ok(reports[0].done < reports[reports.length - 1].done, "есть промежуточный progress callback");
+    assert.ok(reports.every((r) => r.total === 32), "progress содержит полный размер очереди");
+    assert.ok(reports.some((r) => r.matches.has(note.path)), "найденные совпадения доступны до завершения поиска");
+    app.vault.cachedRead = originalRead;
+  });
+
+  await test("content.invalidate: изменение заметки очищает только её анализ, а остальные остаются в LRU", async () => {
+    const cfg = R("services/config").DEFAULTS;
+    const content = R("services/content")({ app, config: cfg });
+    const posts = R("services/posts")({ app, config: { ...cfg, sources: [{ id: "all", folder: "notes", enabled: true }] } }).collect();
+    const note = posts.find((p) => p.path.endsWith("/a.md"));
+    const other = posts.find((p) => p.path.endsWith("/quote.md"));
+    const originalRead = app.vault.cachedRead;
+    let reads = 0;
+    app.vault.cachedRead = async (file) => { reads++; return originalRead(file); };
+    await content.load(note, cfg);
+    await content.load(other, cfg);
+    assert.strictEqual(content.cacheStats().features, 2);
+    const beforeReads = reads;
+    content.invalidate(note.path);
+    assert.strictEqual(content.cacheStats().features, 1, "кэш другой заметки сохранён");
+    assert.strictEqual(content.cacheStats().summaries, 1, "сводка другой заметки сохранена");
+    await content.load(note, cfg);
+    assert.strictEqual(reads, beforeReads + 1, "изменённая заметка прочитана заново");
+    assert.strictEqual(content.cacheStats().features, 2);
+
+    // Syncthing/файловая система могут сохранить прежний mtime. После invalidate старые feats
+    // на объекте карточки не должны подменить новое содержимое при поиске.
+    content.invalidate(note.path);
+    app.vault.cachedRead = async () => "новая версия после синхронизации";
+    const stale = await content.search([note], "атомарн");
+    const fresh = await content.search([note], "синхронизации");
+    assert.ok(!stale.matches.has(note.path), "устаревший post.feats не используется после внешнего изменения");
+    assert.ok(fresh.matches.has(note.path), "поиск читает актуальное тело даже при прежнем mtime");
+    app.vault.cachedRead = originalRead;
+  });
+
+  await test("фильтр «Со ссылками» анализирует тела только после включения и не теряет результаты", async () => {
+    const core = await R("app/main").createCore(plugin);
+    core.db.data.settings.pageSize = 1;
+    const container = document.createElement("div"); container.__attached = true;
+    await R("app/main").mount(core, { container, input: { view: "stream", id: "body-filter" }, sourcePath: "BodyFilter.md", component: {} });
+    await wait(100);
+
+    const originalRead = app.vault.cachedRead;
+    let reads = 0;
+    app.vault.cachedRead = async (file) => { reads++; return originalRead(file); };
+    const linkChip = container.byClass("sf-chip").find((chip) => chip.textContent.includes("Со ссылками"));
+    assert.ok(linkChip, "переключатель ссылки найден");
+    linkChip.click();
+    await wait(700);
+    const linkCards = container.byClass("sf-card");
+    assert.ok(linkCards.some((card) => card.dataset.path.endsWith("/link.md")), "найдена заметка, где внешний URL есть только в теле");
+    assert.ok(reads > 0, "после явного включения фильтра выполнен анализ тел кандидатов");
+    app.vault.cachedRead = originalRead;
+  });
+
+  await test("поиск: лениво находит текст заметки, ё=е, не падает на нечитаемом файле", async () => {
     const { norm } = R("lib/search");
     assert.strictEqual(norm("ЁЛКА Ёж"), "елка еж");
     const orig = app.vault.cachedRead;
     app.vault.cachedRead = async (f) => { if (f.path.endsWith("link.md")) throw new Error("boom"); return orig(f); };
     const c = await mkEnv({ view: "stream", id: "srch2" }); await wait(100);
     const input = c.byClass("sf-search")[0].byClass("sf-input")[0];
-    input.dispatch("focus"); await wait(300);     // индексация (одна заметка нечитаема — остальные индексируются)
-    input.value = "атомарн"; input.dispatch("input"); await wait(250);
+    input.dispatch("focus"); await wait(80);     // фокус не запускает полную индексацию
+    input.value = "атомарн"; input.dispatch("input"); await wait(500);
     const n = c.byClass("sf-card").length;
     app.vault.cachedRead = orig;
     assert.ok(n >= 1, "найдена заметка, где слово есть только в тексте: " + n);
-    assert.ok(c.byClass("sf-search__status")[0].textContent === "", "индексация завершена");
+    assert.ok(c.byClass("sf-search__status")[0].textContent === "", "поиск завершён");
   });
   await test("конструктор: строка поиска по названию или тексту есть в панели фильтров", async () => {
     const c = await mkEnv({ view: "studio", id: "std3" });
@@ -808,6 +905,133 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     assert.strictEqual(R("services/posts")({ app, config: cfg }).collect().length, 4, "источник-папка");
     const r2 = R("services/posts")({ app, config: cfg }); const c1 = r2.collect(); r2.markDirty(); assert.ok(r2.collect() !== c1, "markDirty пересобирает список");
   });
+  await test("posts: первичный список собирается порциями, отдаёт главный поток и переиспользуется", async () => {
+    const files = Array.from({ length: 420 }, (_, i) => ({
+      path: `notes/chunk-${i}.md`, name: `chunk-${i}.md`, basename: `chunk-${i}`,
+      stat: { ctime: 1700000000000, mtime: 1700000000000 + i, size: 120 },
+    }));
+    const mockApp = {
+      vault: { getMarkdownFiles: () => files },
+      metadataCache: {
+        resolvedLinks: { [files[0].path]: { [files[1].path]: 1 } },
+        getFileCache: () => ({}),
+      },
+    };
+    const cfg = { ...R("services/config").DEFAULTS, sources: [{ id: "all", folder: "notes", enabled: true }], excludeFolders: [], excludeTags: [] };
+    const repo = R("services/posts")({ app: mockApp, config: cfg });
+    let timerRan = false;
+    setTimeout(() => { timerRan = true; }, 0);
+    const first = await repo.collectAsync();
+    assert.strictEqual(first.length, files.length);
+    assert.ok(timerRan, "setTimeout выполняется до завершения длинной сборки");
+    assert.strictEqual(repo.find(files[1].path).backlinks, 1, "обратные ссылки сохранены");
+    assert.deepStrictEqual(repo.find(files[0].path).outlinkPaths, [files[1].path], "исходящие пути доступны для точечного пересчёта");
+    assert.strictEqual(repo.cacheStats().backlinkTargets, 1, "репозиторий хранит только счётчики входящих ссылок, а не граф Set-ов");
+    assert.strictEqual(await repo.collectAsync(), first, "второй запрос берёт общий кэш");
+
+    repo.markDirty();
+    const rebuilding = repo.collectAsync();
+    setTimeout(() => repo.markDirty(), 0); // имитируем изменение vault во время сборки
+    const current = await rebuilding;
+    assert.strictEqual(current.length, files.length, "отменённая сборка перезапускается, частичный список не выдаётся");
+    assert.strictEqual(repo.find(files[1].path).backlinks, 1);
+  });
+
+  await test("posts.applyChanges: точечное обновление, входящие ссылки, создание и удаление", async () => {
+    const files = [
+      { path: "notes/a.md", name: "a.md", basename: "a", extension: "md", stat: { ctime: 1700000000000, mtime: 1700000000100, size: 20 } },
+      { path: "notes/b.md", name: "b.md", basename: "b", extension: "md", stat: { ctime: 1700000000000, mtime: 1700000000200, size: 20 } },
+    ];
+    const metadata = {
+      "notes/a.md": { frontmatter: { title: "A" }, tags: [{ tag: "#old" }] },
+      "notes/b.md": { frontmatter: { title: "B" }, tags: [] },
+    };
+    const resolvedLinks = { "notes/a.md": { "notes/b.md": 1 }, "notes/b.md": {} };
+    const mockApp = {
+      vault: {
+        getMarkdownFiles: () => files.slice(),
+        getAbstractFileByPath: (path) => files.find((f) => f.path === path) || null,
+      },
+      metadataCache: {
+        resolvedLinks,
+        getFileCache: (file) => metadata[file.path] || {},
+      },
+    };
+    const cfg = { ...R("services/config").DEFAULTS, sources: [{ id: "all", folder: "notes", enabled: true }], excludeFolders: [], excludeTags: [] };
+    const repo = R("services/posts")( { app: mockApp, config: cfg } );
+    const posts = await repo.collectAsync();
+    assert.strictEqual(repo.find("notes/b.md").backlinks, 1);
+
+    metadata["notes/a.md"] = { frontmatter: { title: "Updated A" }, tags: [{ tag: "#syncthing" }] };
+    resolvedLinks["notes/a.md"] = { "notes/c.md": 1 };
+    files[0].stat.mtime += 1000;
+    const updated = await repo.applyChanges({ upsertPaths: ["notes/a.md"] });
+    assert.ok(updated.applied && updated.upserted === 1);
+    assert.strictEqual(repo.collect(), posts, "массив постов обновляется на месте");
+    assert.ok(repo.find("notes/a.md").tags.includes("syncthing"));
+    assert.strictEqual(repo.find("notes/a.md").title, "Updated A");
+    assert.strictEqual(repo.find("notes/b.md").backlinks, 0, "старый backlink удалён");
+    assert.deepStrictEqual(repo.find("notes/a.md").outlinkPaths, ["notes/c.md"], "исходящие пути обновлены");
+
+    const c = { path: "notes/c.md", name: "c.md", basename: "c", extension: "md", stat: { ctime: 1700000000000, mtime: 1700000000300, size: 10 } };
+    files.push(c); metadata["notes/c.md"] = { frontmatter: { title: "C" }, tags: [] }; resolvedLinks["notes/c.md"] = {};
+    // При появлении цели Obsidian может заново разрешить ранее неразрешённую ссылку другого файла.
+    resolvedLinks["notes/a.md"] = { "notes/c.md": 1 };
+    await repo.applyChanges({ upsertPaths: ["notes/c.md"], rebuildLinks: true });
+    assert.ok(repo.find("notes/c.md"));
+    assert.strictEqual(repo.find("notes/c.md").backlinks, 1, "новая заметка получила входящую ссылку");
+    assert.deepStrictEqual(repo.find("notes/a.md").outlinkPaths, ["notes/c.md"], "при переразрешении ссылок обновлён индекс исходящих путей");
+    assert.strictEqual(repo.find("notes/b.md").backlinks, 0, "старое разрешение ссылки снято");
+
+    files.splice(files.findIndex((f) => f.path === "notes/a.md"), 1);
+    delete metadata["notes/a.md"]; delete resolvedLinks["notes/a.md"];
+    await repo.applyChanges({ deletePaths: ["notes/a.md"], rebuildLinks: true });
+    assert.strictEqual(repo.find("notes/a.md"), null);
+    assert.strictEqual(repo.find("notes/c.md").backlinks, 0);
+    assert.strictEqual(repo.collect().length, 2);
+  });
+
+  await test("posts: ссылки из исключённых папок учитываются и обновляются без пересборки всего индекса", async () => {
+    const files = [
+      { path: "notes/included.md", name: "included.md", basename: "included", stat: { ctime: 1700000000000, mtime: 1700000000100, size: 20 } },
+    ];
+    const resolvedLinks = { "outside/hidden.md": { "notes/included.md": 1 } };
+    const metadata = { "notes/included.md": { tags: [] } };
+    const cfg = { ...R("services/config").DEFAULTS, sources: [{ id: "notes", folder: "notes", enabled: true }], excludeFolders: [], excludeTags: [] };
+    const localApp = {
+      vault: { getMarkdownFiles: () => files.slice(), getAbstractFileByPath: (path) => files.find((f) => f.path === path) || null },
+      metadataCache: { resolvedLinks, getFileCache: (file) => metadata[file.path] || {} },
+    };
+    const repo = R("services/posts")({ app: localApp, config: cfg });
+    await repo.collectAsync();
+    assert.strictEqual(repo.collect().length, 1);
+    assert.strictEqual(repo.find("notes/included.md").backlinks, 1);
+    resolvedLinks["outside/hidden.md"] = {};
+    await repo.applyChanges({ upsertPaths: ["outside/hidden.md"] });
+    assert.strictEqual(repo.find("notes/included.md").backlinks, 0, "старый backlink из исключённой заметки снят");
+  });
+
+  await test("shell: заглушки остаются видимыми, пока PostsRepo собирает 15k-структуру", async () => {
+    const core = await R("app/main").createCore(plugin);
+    const originalCollect = core.repo.collectAsync.bind(core.repo);
+    let release = null;
+    core.repo.collectAsync = () => new Promise((resolve, reject) => {
+      release = () => originalCollect().then(resolve, reject);
+    });
+    const container = document.createElement("div");
+    container.__attached = true;
+    container.clientWidth = 1000;
+    const mounting = R("app/main").mount(core, { container, input: { view: "stream", id: "loading-skeleton" }, sourcePath: "Loading.md", component: {} });
+    await wait(20);
+    assert.ok(typeof release === "function", "render дошёл до collectAsync");
+    assert.ok(container.byClass("sf-loading-grid").length === 1, "заглушки не исчезают во время ожидания данных");
+    release();
+    const instance = await mounting;
+    assert.strictEqual(container.byClass("sf-loading-grid").length, 0, "заглушки убираются после готовности экрана");
+    assert.ok(container.byClass("sf-card").length > 0, "после загрузки отрисованы карточки");
+    instance.destroy();
+  });
+
   await test("code-блок: разбор параметров (view, теги, период, nav, ошибки)", () => {
     const { parseBlock } = R("plugin/block-params");
     const r = parseBlock("view: Лента\ntags: #мысли, Daily\nexclude: архив\nperiod: 30d\nnav: false\nsearch: crdt\nfoo: 1\nмусор");
@@ -820,10 +1044,44 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     assert.ok(plugin.reg.views["journal-stream-view"] && plugin.reg.blocks["journal-stream"] && plugin.reg.tabs.length === 1 && plugin.reg.ribbon.length === 1);
     const ids = plugin.reg.commands.map((c) => c.id);
     for (const id of ["open", "open-overview", "open-stream", "open-bento", "open-collections", "open-studio", "insert-block", "refresh"]) assert.ok(ids.includes(id), "нет команды " + id);
-    assert.ok(plugin.reg.events.length === 4);
+    assert.ok(plugin.reg.events.length === 7, "подписки на vault modify/create/delete/rename и metadataCache changed/deleted/resolved");
     let inserted = ""; plugin.reg.commands.find((c) => c.id === "insert-block").editorCallback({ replaceSelection: (t) => { inserted = t; } });
     assert.ok(inserted.startsWith("```journal-stream"));
   });
+  await test("внешнее изменение через Syncthing обновляет пост после metadataCache.changed", async () => {
+    const core = plugin.core;
+    const path = NOTES[0].path;
+    const file = app.vault.getAbstractFileByPath(path);
+    const oldTags = NOTES[0].tags;
+    const before = core.repo.collect();
+    assert.ok(core.repo.find(path));
+    NOTES[0].tags = ["#syncthing-test"];
+    file.stat.mtime += 2500;
+    app.vault.__emit("modify", file); // инвалидирует кэш текста немедленно; metadata ещё может быть старым
+    app.metadataCache.__emit("changed", file); // MetadataCache уже обновлён
+    await wait(650);
+    assert.ok(core.repo.find(path).tags.includes("syncthing-test"));
+    assert.strictEqual(core.repo.collect(), before, "репозиторий обновлён точечно, без полной пересборки массива");
+    NOTES[0].tags = oldTags;
+    file.stat.mtime += 2500;
+    app.metadataCache.__emit("changed", file);
+    await wait(650);
+  });
+
+  await test("список заметок и кэш анализа общие для всех вкладок одного экземпляра плагина", async () => {
+    const core = await R("app/main").createCore(plugin);
+    const a = document.createElement("div"), b = document.createElement("div");
+    a.__attached = true; b.__attached = true;
+    const first = await R("app/main").mount(core, { container: a, input: { view: "stream", id: "shared-a" }, sourcePath: "NoteA.md", component: {} });
+    const second = await R("app/main").mount(core, { container: b, input: { view: "bento", id: "shared-b" }, sourcePath: "NoteB.md", component: {} });
+    assert.strictEqual(first.ctx.content, core.content);
+    assert.strictEqual(second.ctx.content, core.content);
+    assert.strictEqual(first.ctx.repo, core.repo);
+    assert.strictEqual(second.ctx.repo, core.repo);
+    assert.strictEqual(first.ctx.repo.collect(), second.ctx.repo.collect(), "массив постов не собирается повторно");
+    first.destroy(); second.destroy();
+  });
+
   await test("вкладка (ItemView): открытие, переход в раздел, закрытие убирает всё", async () => {
     const view = plugin.reg.views["journal-stream-view"]({ id: "leaf1" });
     view.contentEl.__attached = true; await view.onOpen(); await wait(60);

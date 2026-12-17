@@ -1,17 +1,15 @@
-// ui/filters/search-bar.js — поиск по названию или тексту + диапазон дат (от и до).
-// Три параметра независимы: изменение ЛЮБОГО из них сразу применяет фильтр (текст — с задержкой 0,1 с, даты — мгновенно).
-// Индексация текстов идёт в фоне (autoIndex) или при первом фокусе; пока она не закончилась, рядом виден прогресс.
+// ui/filters/search-bar.js — поиск по названию, тегам и тексту + диапазон дат.
+// Полнотекстовый поиск ленивый: чтение тел запускается только после ввода запроса.
 const { h } = require("lib/dom");
 const { icon } = require("lib/icons");
 const { debounce } = require("lib/async");
 
 module.exports = function searchBar(ctx, { posts, placeholder = "Поиск по названию или тексту…", cls = "" }) {
   const status = h("span", { class: "sf-search__status" });
-  const apply = debounce((v) => ctx.actions.setFilter({ text: v }), 100);
+  const apply = debounce((v) => ctx.actions.setFilter({ text: v }), 220);
   const f0 = ctx.store.get().filter;
 
   const input = h("input", { class: "sf-input", type: "search", placeholder, value: f0.text || "", enterkeyhint: "search",
-    onFocus: () => ctx.indexer.ensure(posts),
     onInput: (e) => { clearBtn.style.display = e.target.value ? "" : "none"; apply(e.target.value); },
     onKeydown: (e) => { if (e.key === "Escape") { input.value = ""; clearBtn.style.display = "none"; ctx.actions.setFilter({ text: "" }); } } });
   const clearBtn = h("button", { type: "button", class: "sf-search__clear", title: "Очистить", style: { display: input.value ? "" : "none" }, onClick: () => { input.value = ""; clearBtn.style.display = "none"; ctx.actions.setFilter({ text: "" }); } }, icon("x", { size: 13 }));
@@ -32,9 +30,26 @@ module.exports = function searchBar(ctx, { posts, placeholder = "Поиск по
     h("div", { class: "sf-daterange", role: "group", "aria-label": "Диапазон дат" }, from.el, to.el, datesClear),
     status);
 
-  const showStatus = (s) => { status.textContent = s.running ? `индексация ${s.i}/${s.n}` : ""; status.title = s.running ? "Пока тексты не проиндексированы, поиск идёт по заголовкам и тегам" : ""; };
-  showStatus(ctx.indexer.status());
-  const offIndex = ctx.indexer.onChange(showStatus);
+  let searchState = ctx.searchStatus ? ctx.searchStatus.state : { running: false };
+  let indexState = ctx.indexer.status();
+  const showStatus = () => {
+    if (searchState.running) {
+      const label = searchState.phase === "analysis" ? "анализ" : "поиск";
+      const progress = searchState.total ? `${searchState.completed || 0}/${searchState.total}` : "…";
+      const found = Number.isFinite(searchState.results) ? ` · ${searchState.results} найдено` : "";
+      status.textContent = `${label} ${progress}${found}`;
+      status.title = searchState.phase === "analysis" ? "Анализ содержимого для выбранного фильтра" : "Чтение содержимого подходящих заметок; полный текст не сохраняется в кэш плагина";
+    } else if (indexState.running) {
+      status.textContent = `анализ ${indexState.i}/${indexState.n}`;
+      status.title = "Фоновый анализ признаков карточек";
+    } else {
+      status.textContent = "";
+      status.title = "";
+    }
+  };
+  showStatus();
+  const offIndex = ctx.indexer.onChange((s) => { indexState = s; showStatus(); });
+  const offSearch = ctx.searchStatus ? ctx.searchStatus.subscribe((s) => { searchState = s; showStatus(); }) : () => {};
   // внешний сброс фильтра (формула, «Сбросить», подборка) → синхронизируем поля
   const offStore = ctx.store.subscribe((s) => {
     const f = s.filter;
@@ -43,5 +58,5 @@ module.exports = function searchBar(ctx, { posts, placeholder = "Поиск по
     if (to.field.value !== (f.dateTo || "")) to.field.value = f.dateTo || "";
     syncDates();
   }, ["filter"]);
-  return { el, dispose: () => { offIndex(); offStore(); } };
+  return { el, dispose: () => { offIndex(); offSearch(); offStore(); } };
 };

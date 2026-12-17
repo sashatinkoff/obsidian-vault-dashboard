@@ -34,7 +34,7 @@ module.exports = function createCard(ctx, post) {
     let body = frame();
     if (!loaded) body.append(h("div", { class: "sf-skeleton" }, h("i"), h("i"), h("i")));
     try {
-      const feats = await ctx.content.load(post);
+      const feats = await ctx.content.load(post, ctx.config);
       if (!feats) return;
       const before = post.type;
       post.type = types.resolve(post, feats).id;
@@ -45,6 +45,10 @@ module.exports = function createCard(ctx, post) {
     } catch (e) {
       console.error("[journal-stream] карточка", post.path, e);
       body.append(h("div", { class: "sf-media-missing" }, "Не удалось прочитать заметку"));
+    } finally {
+      // DOM уже содержит отрисованное тело; не удерживаем полный Markdown в объекте поста.
+      // Если поиск понадобится позже, он прочитает заметку через cachedRead().
+      post.feats = null;
     }
   }
   el.sfReady = hydrate();

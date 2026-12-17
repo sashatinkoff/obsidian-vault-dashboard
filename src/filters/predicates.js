@@ -21,9 +21,13 @@ const predicates = {
     return true;
   },
   backlinks: (p, f) => p.backlinks >= (f.minBacklinks || 0),
-  text: (p, f) => {
+  text: (p, f, _now, textMatches) => {
     const words = norm((f.text || "").trim()).split(/\s+/).filter(Boolean);
-    return words.every((w) => p.search.includes(w) || (p.searchBody || "").includes(w));
+    if (!words.length) return true;
+    // Когда текстовый поиск уже выполнен асинхронно, используем его набор совпадений.
+    // Без набора (например, в простых синхронных расчётах) проверяем только метаданные.
+    if (textMatches) return textMatches.has(p.path);
+    return words.every((w) => p.search.includes(w));
   },
 };
 module.exports = { predicates, tagHit };
