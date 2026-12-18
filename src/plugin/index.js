@@ -37,7 +37,28 @@ async function setup(plugin) {
   // но обновление карточки ждёт metadataCache.changed: событие changed приходит после обновления кэша YAML/ссылок.
   const pendingUpserts = new Set();
   const pendingDeletes = new Set();
+  // Только vault.modify считается началом реального изменения файла. MetadataCache.changed
+  // также массово срабатывает при холодном старте для всех заметок — эти события нельзя
+  // превращать в 15k повторных upsert-операций.
+  const awaitingMetadataChange = new Map();
+  let metadataWaitCleanupTimer = null;
   let rebuildLinks = false;
+
+  function scheduleMetadataWaitCleanup() {
+    if (metadataWaitCleanupTimer !== null || disposed) return;
+    metadataWaitCleanupTimer = setTimeout(() => {
+      metadataWaitCleanupTimer = null;
+      const cutoff = Date.now() - 15000;
+      for (const [path, modifiedAt] of awaitingMetadataChange) {
+        if (modifiedAt < cutoff) awaitingMetadataChange.delete(path);
+      }
+      if (awaitingMetadataChange.size) scheduleMetadataWaitCleanup();
+    }, 15000);
+  }
+
+  function clearMetadataWait(path) {
+    awaitingMetadataChange.delete(path);
+  }
   let timer = null;
   let flushing = false;
   let disposed = false;
@@ -60,6 +81,7 @@ async function setup(plugin) {
   function queueDelete(fileOrPath, delay = 500) {
     const path = typeof fileOrPath === "string" ? fileOrPath : fileOrPath && fileOrPath.path;
     if (!path || !String(path).toLowerCase().endsWith(".md")) return;
+    clearMetadataWait(path);
     core.content.invalidate(path);
     pendingUpserts.delete(path);
     pendingDeletes.add(path);
@@ -78,6 +100,16 @@ async function setup(plugin) {
       deletePaths: [...pendingDeletes],
       rebuildLinks,
     };
+    // Оставляем ожидание metadataCache.changed после защитного таймаута vault.modify:
+    // если MetadataCache запоздал, позднее событие запустит корректирующий upsert.
+    for (const path of batch.deletePaths) clearMetadataWait(path);
+    if (core.db.data.settings.debug) {
+      console.debug("[journal-stream:sync] пакет изменений", {
+        upserts: batch.upsertPaths.length,
+        deletes: batch.deletePaths.length,
+        rebuildLinks: batch.rebuildLinks,
+      });
+    }
     pendingUpserts.clear();
     pendingDeletes.clear();
     rebuildLinks = false;
@@ -98,7 +130,14 @@ async function setup(plugin) {
 
   // modify наступает до обновления MetadataCache. Инвалидируем текст немедленно, а карточку
   // обновим позже; если MetadataCache.changed придёт, он сократит ожидание до 500 мс.
-  plugin.registerEvent(plugin.app.vault.on("modify", (file) => queueUpsert(file, 1600)));
+  plugin.registerEvent(plugin.app.vault.on("modify", (file) => {
+    const path = file && file.path;
+    if (path && String(path).toLowerCase().endsWith(".md")) {
+      awaitingMetadataChange.set(path, Date.now());
+      scheduleMetadataWaitCleanup();
+    }
+    queueUpsert(file, 1600);
+  }));
   plugin.registerEvent(plugin.app.vault.on("create", (file) => {
     rebuildLinks = true;
     queueUpsert(file, 500);
@@ -109,15 +148,27 @@ async function setup(plugin) {
     rebuildLinks = true;
     queueUpsert(file, 500);
   }));
-  plugin.registerEvent(plugin.app.metadataCache.on("changed", (file) => queueUpsert(file, 500)));
+  // changed срабатывает и при первоначальном построении MetadataCache (по одному разу на
+  // множество файлов). Реальное изменение уже отмечено vault.modify; changed лишь сообщает,
+  // что YAML/ссылки обновились и можно не ждать защитный таймаут 1600 мс.
+  plugin.registerEvent(plugin.app.metadataCache.on("changed", (file) => {
+    const path = file && file.path;
+    if (path && awaitingMetadataChange.has(path)) {
+      clearMetadataWait(path);
+      queueUpsert(file, 500);
+    }
+  }));
   plugin.registerEvent(plugin.app.metadataCache.on("deleted", (file) => queueDelete(file, 500)));
 
-  // resolved — однократное завершение первичного разрешения ссылок всего vault.
-  // Если оно пришло после открытия ленты, пересобираем только список MetadataCache, не тела заметок.
+  // На холодном старте initial build может начаться до завершения MetadataCache.
+  // Пересобираем его не более одного раза после resolved, но только если работа уже шла
+  // или успела завершиться. Если событие пришло раньше — последующий build сразу увидит готовые данные.
   let initiallyResolved = false;
   plugin.registerEvent(plugin.app.metadataCache.on("resolved", () => {
     if (initiallyResolved || disposed) return;
     initiallyResolved = true;
+    if (!core.repo.isCached() && !core.repo.isBuilding()) return;
+    if (core.db.data.settings.debug) console.debug("[journal-stream:startup] MetadataCache завершил первичное разрешение; обновляем ранний PostsRepo");
     core.repo.markDirty();
     for (const instance of [...core.instances]) instance.refresh ? instance.refresh() : instance.markDirty();
   }));
@@ -125,9 +176,12 @@ async function setup(plugin) {
   plugin.__journalStreamSyncDispose = () => {
     disposed = true;
     if (timer !== null) clearTimeout(timer);
+    if (metadataWaitCleanupTimer !== null) clearTimeout(metadataWaitCleanupTimer);
     timer = null;
+    metadataWaitCleanupTimer = null;
     pendingUpserts.clear();
     pendingDeletes.clear();
+    awaitingMetadataChange.clear();
   };
 }
 

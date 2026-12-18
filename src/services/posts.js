@@ -141,6 +141,7 @@ module.exports = function createPostsRepo({ app, config }) {
     if (pending) return pending;
 
     const run = generation;
+    const startedAt = Date.now();
     let task;
     task = (async () => {
       const result = await buildAsync(() => run !== generation);
@@ -148,7 +149,14 @@ module.exports = function createPostsRepo({ app, config }) {
         if (pending === task) pending = null;
         return collectAsync();
       }
-      return store(result);
+      const posts = store(result);
+      if (config.debug) console.info("[journal-stream:startup] PostsRepo готов", {
+        posts: posts.length,
+        linkSources: outgoingByPath.size,
+        backlinkTargets: backlinkCounts.size,
+        elapsedMs: Date.now() - startedAt,
+      });
+      return posts;
     })().finally(() => { if (pending === task) pending = null; });
     pending = task;
     return task;
@@ -180,6 +188,29 @@ module.exports = function createPostsRepo({ app, config }) {
     }
   }
 
+  // Удаляем группу за один проход. Последовательные splice/removePath на больших пачках
+  // превращают массовую синхронизацию в O(N²) и надолго занимают главный поток.
+  async function removePaths(paths, isCancelled = () => false) {
+    const remove = paths instanceof Set ? paths : new Set(paths || []);
+    if (!remove.size) return 0;
+    let write = 0, deleted = 0;
+    for (let read = 0; read < cache.length; read++) {
+      if (isCancelled()) return deleted;
+      const post = cache[read];
+      if (remove.has(post.path)) {
+        byPath.delete(post.path);
+        positionByPath.delete(post.path);
+        deleted++;
+      } else {
+        cache[write] = post;
+        positionByPath.set(post.path, write++);
+      }
+      if ((read + 1) % POST_CHUNK_SIZE === 0) await yieldToMain();
+    }
+    cache.length = write;
+    return deleted;
+  }
+
   // Применяет пачку событий Obsidian/Syncthing к уже построенному списку.
   // Для обычного modify меняются только счётчики затронутых целей; полный проход по resolvedLinks
   // нужен только для структурных событий create/delete/rename, когда Obsidian мог переразрешить ссылки.
@@ -200,66 +231,77 @@ module.exports = function createPostsRepo({ app, config }) {
       if (!links || run !== generation) return { applied: false, upserted: 0, deleted: 0 };
       backlinkCounts = links.backlinkCounts;
       outgoingByPath = links.outgoingByPath;
-      // При создании/переименовании Obsidian может заново разрешить ссылки из других заметок.
-      // Обновляем карточки только там, где изменились исходящие пути; их массивы разделяются с индексом.
-      for (const oldPost of cache.slice()) {
+
+      // При переразрешении ссылок проверяем посты порциями. Не создаём cache.slice() с
+      // дополнительной копией 15k ссылок на объекты и не блокируем UI на одном длинном цикле.
+      const removeAfterResolve = new Set();
+      for (let i = 0; i < cache.length; i++) {
+        if (run !== generation) return { applied: false, upserted: 0, deleted: 0 };
+        const oldPost = cache[i];
         if (upserts.has(oldPost.path) || deletes.has(oldPost.path)) continue;
         const nextTargets = outgoingByPath.get(oldPost.path) || [];
         const previous = oldPost.outlinkPaths || [];
-        const same = previous.length === nextTargets.length && previous.every((target, i) => target === nextTargets[i]);
+        const same = previous.length === nextTargets.length && previous.every((target, j) => target === nextTargets[j]);
         if (same) {
           oldPost.outlinkPaths = nextTargets;
           oldPost.links = nextTargets.length;
           oldPost.backlinks = backlinkCounts.get(oldPost.path) || 0;
-          continue;
+        } else {
+          const file = app.vault.getAbstractFileByPath(oldPost.path);
+          const updated = includedPost(file, backlinkCounts, outgoingByPath);
+          if (!updated) removeAfterResolve.add(oldPost.path);
+          else { cache[i] = updated; byPath.set(oldPost.path, updated); }
         }
-        const file = app.vault.getAbstractFileByPath(oldPost.path);
-        const updated = includedPost(file, backlinkCounts, outgoingByPath);
-        const oldIndex = positionByPath.get(oldPost.path);
-        if (!updated) {
-          removePath(oldPost.path);
-        } else if (oldIndex != null) {
-          cache[oldIndex] = updated;
-          byPath.set(oldPost.path, updated);
-        }
+        if ((i + 1) % POST_CHUNK_SIZE === 0) await yieldToMain();
       }
+      if (removeAfterResolve.size) deleted += await removePaths(removeAfterResolve, () => run !== generation);
     } else {
       const resolved = (app.metadataCache && app.metadataCache.resolvedLinks) || {};
-      for (const path of new Set([...upserts, ...deletes])) {
+      const changedPaths = new Set([...upserts, ...deletes]);
+      let processed = 0;
+      for (const path of changedPaths) {
+        if (run !== generation) return { applied: false, upserted: 0, deleted: 0 };
         const oldTargets = outgoingByPath.get(path) || [];
         const nextTargets = deletes.has(path) ? [] : linkTargetsFor(path, resolved);
         changeBacklinkCounts(oldTargets, nextTargets, affectedTargets);
         if (nextTargets.length) outgoingByPath.set(path, nextTargets); else outgoingByPath.delete(path);
+        if ((++processed) % POST_CHUNK_SIZE === 0) await yieldToMain();
       }
     }
 
     let upserted = 0, deleted = 0;
-    for (const path of deletes) if (removePath(path)) deleted++;
+    if (deletes.size) deleted += await removePaths(deletes, () => run !== generation);
 
+    const removeAfterUpsert = new Set();
+    let processedUpserts = 0;
     for (const path of upserts) {
       if (run !== generation) return { applied: false, upserted, deleted };
       const file = app.vault.getAbstractFileByPath(path);
       const post = includedPost(file, backlinkCounts, outgoingByPath);
       const oldIndex = positionByPath.get(path);
       if (!post) {
-        if (removePath(path)) deleted++;
-        continue;
-      }
-      if (oldIndex == null) {
+        if (oldIndex != null) removeAfterUpsert.add(path);
+      } else if (oldIndex == null) {
         positionByPath.set(path, cache.length);
         cache.push(post);
+        byPath.set(path, post);
+        upserted++;
       } else {
         cache[oldIndex] = post;
+        byPath.set(path, post);
+        upserted++;
       }
-      byPath.set(path, post);
-      upserted++;
+      if ((++processedUpserts) % POST_CHUNK_SIZE === 0) await yieldToMain();
     }
+    if (removeAfterUpsert.size) deleted += await removePaths(removeAfterUpsert, () => run !== generation);
 
     // Обновляем backlink-счётчики заметок, на которые указывал изменённый документ.
     if (!rebuildLinks) {
+      let processedTargets = 0;
       for (const path of affectedTargets) {
         const post = byPath.get(path);
         if (post) post.backlinks = backlinkCounts.get(path) || 0;
+        if ((++processedTargets) % POST_CHUNK_SIZE === 0) await yieldToMain();
       }
     }
     return { applied: true, upserted, deleted, affected: affectedTargets.size };
@@ -284,6 +326,7 @@ module.exports = function createPostsRepo({ app, config }) {
     refresh: () => { markDirty(); },
     markDirty,
     isCached: () => !!cache,
+    isBuilding: () => !!pending,
     cacheStats: () => ({ posts: cache ? cache.length : 0, backlinkTargets: backlinkCounts.size, linkSources: outgoingByPath.size }),
   };
 };

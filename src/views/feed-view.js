@@ -230,24 +230,28 @@ module.exports = function createFeedView({ id, title, icon, fixedLayout }) {
       }
 
       drawFeed();
-      const unsub = store.subscribe(drawFeed, ["filter", "quick", "seed", "layout", "page"]);
+      const unsub = store.subscribe(drawFeed, ["filter", "quick", "seed", "randomCount", "layout", "page"]);
 
       // Полный анализ всех тел оставлен только как явная настройка для точного определения
       // контентных типов/атрибутов. Он больше не нужен для полнотекстового поиска.
       if (config.deepScan) {
-        let cancelled = false, timer = null, idleId = null;
+        let cancelled = false, started = false, timer = null, idleId = null;
         const start = () => {
           if (cancelled || ctx.destroyed) return;
+          started = true;
           ctx.indexer.ensure(posts).catch((e) => console.warn("[journal-stream] фоновый анализ", e));
         };
         const win = typeof window !== "undefined" ? window : null;
-        if (win && typeof win.requestIdleCallback === "function") idleId = win.requestIdleCallback(start, { timeout: 5000 });
-        else timer = setTimeout(start, 1500);
+        // Не форсируем тяжёлый обход всего vault через timeout: requestIdleCallback
+        // запускает его только в свободное время. На WebView без rIC откладываем минимум на 30 с.
+        if (win && typeof win.requestIdleCallback === "function") idleId = win.requestIdleCallback(start);
+        else timer = setTimeout(start, 30000);
         const previous = unsub;
         ctx.onSearchViewDispose = () => {
           cancelled = true;
           if (timer !== null) clearTimeout(timer);
           if (idleId !== null && win && typeof win.cancelIdleCallback === "function") win.cancelIdleCallback(idleId);
+          if (started) ctx.indexer.reset();
           previous();
         };
       }

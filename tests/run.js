@@ -84,13 +84,19 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     assert.strictEqual(hm.length, 53); assert.ok(hm.every((c) => c.length === 7));
     assert.deepStrictEqual(R("stats/tags").tagCounts([{ tags: ["a", "b"] }, { tags: ["a"] }]), [{ tag: "a", count: 2 }, { tag: "b", count: 1 }]);
   });
-  await test("quick: today + random детерминирован", () => {
+  await test("quick: today + random детерминирован и поддерживает 12/24/36", () => {
     const Q = R("filters/quick-modes"), now = Date.now();
-    const ps = [mk({ ts: now }), mk({ ts: now - 365 * 864e5 }), mk({ ts: now - 100 * 864e5 })];
+    const ps = Array.from({ length: 50 }, (_, i) => mk({ path: `n${i}.md`, ts: now - i * 864e5 }));
     const c = { now, seed: 7, config: { randomCount: 2 }, flags: { isFavorite: () => false } };
     assert.ok(Q.applyQuick(ps, "today", c).length >= 1);
     assert.deepStrictEqual(Q.applyQuick(ps, "random", c), Q.applyQuick(ps, "random", c));
-    assert.strictEqual(Q.applyQuick(ps, "random", c).length, 2);
+    assert.strictEqual(Q.applyQuick(ps, "random", c).length, 2, "legacy fallback из config сохраняется");
+    const r12 = Q.applyQuick(ps, "random", { ...c, randomCount: 12 });
+    const r24 = Q.applyQuick(ps, "random", { ...c, randomCount: 24 });
+    const r36 = Q.applyQuick(ps, "random", { ...c, randomCount: 36 });
+    assert.deepStrictEqual([r12.length, r24.length, r36.length], [12, 24, 36]);
+    assert.deepStrictEqual(r24.slice(0, 12).map((p) => p.path), r12.map((p) => p.path), "увеличение лимита сохраняет прежний порядок выборки");
+    assert.deepStrictEqual(r36.slice(0, 24).map((p) => p.path), r24.map((p) => p.path));
   });
 
   await test("lib/layout.columnCount: min/max и телефон", () => {
@@ -660,6 +666,30 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     app.vault.cachedRead = originalRead;
   });
 
+  await test("indexer: reset отменяет фоновый preload", async () => {
+    let cancelled = null;
+    const ctx = {
+      content: {
+        pendingAsync: async () => [{}],
+        preload: async (_posts, _progress, _config, _pending, isCancelled) => {
+          cancelled = isCancelled;
+          await wait(5);
+          return { indexed: 1 };
+        },
+      },
+      config: {}, store: { get: () => ({ filter: { text: "" } }) },
+      destroyed: false, actions: { setFilter() {} },
+    };
+    const indexer = R("services/indexer")(ctx);
+    const task = indexer.ensure([{}]);
+    await wait(0);
+    indexer.reset();
+    await task;
+    assert.strictEqual(typeof cancelled, "function");
+    assert.strictEqual(cancelled(), true, "preload должен увидеть отмену после reset");
+    assert.strictEqual(indexer.status().done, false);
+  });
+
   await test("фильтр «Со ссылками» анализирует тела только после включения и не теряет результаты", async () => {
     const core = await R("app/main").createCore(plugin);
     core.db.data.settings.pageSize = 1;
@@ -874,6 +904,22 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     assert.ok(/\.sf-root \{[^}]*overflow-x: clip/.test(css) && css.includes(".sf-root.is-forced-desktop { overflow-x: visible; }"));
     assert.ok(/\.sf-daterange \{[^}]*flex-wrap: wrap/.test(css));
   });
+  await test("рандомные: выбор 12/24/36 применяется и сохраняется", async () => {
+    const c = await mkEnv({ view: "stream", id: "random-count-controls" }); await wait(40);
+    c.byClass("sf-quick--random")[0].click(); await wait(30);
+    let buttons = c.byClass("sf-random-count__btn");
+    assert.deepStrictEqual(buttons.map((b) => b.textContent), ["12", "24", "36"]);
+    assert.ok(buttons[0].classList.contains("is-active"), "по умолчанию выбран лимит 12");
+    buttons.find((b) => b.attrs["data-count"] === "24").click(); await wait(520);
+    buttons = c.byClass("sf-random-count__btn");
+    assert.ok(buttons[1].classList.contains("is-active"), "кнопка 24 становится активной");
+    assert.strictEqual(readDb().ui.randomCount, 24, "значение сохраняется в data.json");
+
+    const restored = await mkEnv({ view: "stream", id: "random-count-restored" }); await wait(30);
+    restored.byClass("sf-quick--random")[0].click(); await wait(20);
+    const restoredButtons = restored.byClass("sf-random-count__btn");
+    assert.ok(restoredButtons[1].classList.contains("is-active"), "значение восстанавливается после нового mount");
+  });
   await test("открытие заметки по клику на заголовок", async () => {
     const c = await mkEnv({ view: "stream", id: "open" });
     app.opened.length = 0;
@@ -1048,6 +1094,40 @@ const test = async (name, fn) => { try { await fn(); passed++; console.log("  ok
     let inserted = ""; plugin.reg.commands.find((c) => c.id === "insert-block").editorCallback({ replaceSelection: (t) => { inserted = t; } });
     assert.ok(inserted.startsWith("```journal-stream"));
   });
+  await test("MetadataCache.changed при холодном старте не превращается в массовый upsert", async () => {
+    const core = plugin.core;
+    const originalApply = core.repo.applyChanges.bind(core.repo);
+    let calls = 0;
+    core.repo.applyChanges = async (...args) => { calls++; return originalApply(...args); };
+    // Имитируем восстановление кэша Obsidian для большого vault: changed приходит для каждого файла.
+    for (let i = 0; i < 15000; i++) app.metadataCache.__emit("changed", { path: `notes/bootstrap-${i}.md` });
+    await wait(650);
+    assert.strictEqual(calls, 0, "начальная индексация MetadataCache не должна пересобирать все карточки");
+    core.repo.applyChanges = originalApply;
+  });
+
+  await test("posts.applyChanges: массовые обновления отдают управление интерфейсу", async () => {
+    const files = Array.from({ length: 700 }, (_, i) => ({
+      path: `notes/syncthing-${i}.md`, name: `syncthing-${i}.md`, basename: `syncthing-${i}`,
+      stat: { ctime: 1700000000000, mtime: 1700000000000 + i, size: 20 },
+    }));
+    const metadata = Object.fromEntries(files.map((file, i) => [file.path, { frontmatter: { title: `Title ${i}` }, tags: [] }]));
+    const mockApp = {
+      vault: { getMarkdownFiles: () => files, getAbstractFileByPath: (path) => files.find((f) => f.path === path) || null },
+      metadataCache: { resolvedLinks: {}, getFileCache: (file) => metadata[file.path] || {} },
+    };
+    const cfg = { ...R("services/config").DEFAULTS, sources: [{ id: "all", folder: "notes", enabled: true }], excludeFolders: [], excludeTags: [] };
+    const repo = R("services/posts")({ app: mockApp, config: cfg });
+    await repo.collectAsync();
+    for (let i = 0; i < files.length; i++) metadata[files[i].path].frontmatter.title = `Updated ${i}`;
+    let timerRan = false;
+    setTimeout(() => { timerRan = true; }, 0);
+    const result = await repo.applyChanges({ upsertPaths: files.map((f) => f.path) });
+    assert.strictEqual(result.upserted, files.length);
+    assert.ok(timerRan, "массовое обновление разбивается на порции");
+    assert.strictEqual(repo.find(files[699].path).title, "Updated 699");
+  });
+
   await test("внешнее изменение через Syncthing обновляет пост после metadataCache.changed", async () => {
     const core = plugin.core;
     const path = NOTES[0].path;

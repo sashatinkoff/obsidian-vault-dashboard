@@ -34,6 +34,7 @@ module.exports = function createActions(ctx) {
     setViewModeTo: (viewMode) => store.set({ viewMode }),
     setViewMode: (mode) => store.set({ viewMode: store.get().viewMode === mode ? "auto" : mode }),
     setInsightsCount: (insightsCount) => store.set({ insightsCount }),
+    setRandomCount: (randomCount) => { const n = Number(randomCount); if ([12, 24, 36].includes(n)) store.set({ randomCount: n, page: 1 }); },
     setLayout: (layout) => store.set({ layout }),
     setCollapsed: (collapsed) => store.set({ collapsed }),
     nextPage: () => store.set({ page: store.get().page + 1 }),

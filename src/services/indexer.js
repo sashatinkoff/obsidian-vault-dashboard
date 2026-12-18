@@ -31,7 +31,7 @@ module.exports = function createIndexer(ctx) {
           state.i = i;
           state.n = n;
           if (i % 20 === 0 || i === n) emit();
-        }, ctx.config, true);
+        }, ctx.config, true, () => run !== generation);
       }).then((result) => {
         if (run !== generation) return result;
         if (state.running) {
